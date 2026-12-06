@@ -12,7 +12,8 @@ meta = json.load(open(os.path.join(HERE, 'metadata.json'), encoding='utf-8'))
 version = meta['versions'][0]['version']
 os.makedirs(os.path.join(HERE, 'dist'), exist_ok=True)
 out = os.path.join(HERE, 'dist', f'impedora-board-check-{version}.zip')
-files = ['metadata.json', 'plugins/__init__.py', 'plugins/impedora_action.py', 'plugins/handoff.py', 'plugins/icon.png', 'resources/icon.png']
+files = ['metadata.json', 'plugins/__init__.py', 'plugins/impedora_action.py', 'plugins/panel.py', 'plugins/handoff.py',
+         'plugins/web/panel.html', 'plugins/web/panel.js', 'plugins/icon.png', 'resources/icon.png']
 install = 0
 with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
     for f in files:
