@@ -3,6 +3,7 @@
 # (download URL, sha256, sizes) to paste into the metadata merge request at gitlab.com/kicad/addons/metadata.
 #   python3 kicad-plugin/build.py
 import hashlib
+import re
 import json
 import os
 import zipfile
@@ -10,6 +11,9 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 meta = json.load(open(os.path.join(HERE, 'metadata.json'), encoding='utf-8'))
 version = meta['versions'][0]['version']
+# KiCad's package schema (go.kicad.org/pcm/schemas/v1): KiCad refuses to read a package whose tags break it.
+bad = [t for t in meta.get('tags', []) if not re.fullmatch(r'[a-z][-a-z0-9]{0,48}[a-z0-9]', t)]
+assert not bad, f'tags KiCad will reject (lower case, digits and - only): {bad}'
 os.makedirs(os.path.join(HERE, 'dist'), exist_ok=True)
 out = os.path.join(HERE, 'dist', f'impedora-board-check-{version}.zip')
 files = ['metadata.json', 'plugins/__init__.py', 'plugins/impedora_action.py', 'plugins/panel.py', 'plugins/handoff.py',

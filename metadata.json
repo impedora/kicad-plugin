@@ -17,17 +17,17 @@
     "Source code": "https://github.com/impedora/kicad-plugin"
   },
   "tags": [
-    "signal integrity",
+    "signal-integrity",
     "impedance",
     "drc",
     "checker",
-    "high speed",
+    "high-speed",
     "usb",
     "verification"
   ],
   "versions": [
     {
-      "version": "1.1.1",
+      "version": "1.1.2",
       "status": "stable",
       "kicad_version": "7.0",
       "kicad_version_max": "10.99"
