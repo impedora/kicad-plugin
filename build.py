@@ -1,0 +1,25 @@
+# Builds the KiCad Plugin and Content Manager package: dist/impedora-board-check-<version>.zip, laid out as
+# the PCM expects (metadata.json, plugins/, resources/), and prints the repository entry for that version
+# (download URL, sha256, sizes) to paste into the metadata merge request at gitlab.com/kicad/addons/metadata.
+#   python3 kicad-plugin/build.py
+import hashlib
+import json
+import os
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+meta = json.load(open(os.path.join(HERE, 'metadata.json'), encoding='utf-8'))
+version = meta['versions'][0]['version']
+os.makedirs(os.path.join(HERE, 'dist'), exist_ok=True)
+out = os.path.join(HERE, 'dist', f'impedora-board-check-{version}.zip')
+files = ['metadata.json', 'plugins/__init__.py', 'plugins/impedora_action.py', 'plugins/handoff.py', 'plugins/icon.png', 'resources/icon.png']
+install = 0
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+    for f in files:
+        z.write(os.path.join(HERE, f), f)
+        install += os.path.getsize(os.path.join(HERE, f))
+data = open(out, 'rb').read()
+entry = dict(meta['versions'][0], download_url=f'https://github.com/impedora/kicad-plugin/releases/download/v{version}/impedora-board-check-{version}.zip',
+             download_sha256=hashlib.sha256(data).hexdigest(), download_size=len(data), install_size=install)
+print(out)
+print(json.dumps(entry, indent=2))

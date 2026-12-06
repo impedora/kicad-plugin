@@ -1,0 +1,28 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v1",
+  "name": "Impedora Board check",
+  "description": "Check impedance, return paths, via stubs and first-board mistakes in your browser",
+  "description_full": "Adds an Impedora Board check button to the PCB editor. One click opens the board in Impedora Board check (impedora.com/board-check), which runs in your browser: the board is handed from a page on your computer to the Board check tab, and is never uploaded.\n\nIt checks what passes DRC but can still stop a board working:\n- Signal integrity: the impedance of every USB, Ethernet, HDMI, PCIe, DDR and RF net with a 2D field solver (your stackup and solder mask), length matching and lane skew, via stubs and loss, gaps in the reference plane, return vias, crosstalk.\n- First-board mistakes: USB-C CC resistors, crystal placement, buck converter layout, STM32 BOOT0, ESP32 strapping pins, programming access, I2C pull-ups, LED resistors, decoupling.\n\nUnsaved edits are included, and netclass impedance targets are read from the project file. Each finding links to its place on the board.",
+  "identifier": "com.impedora.board-check",
+  "type": "plugin",
+  "author": {
+    "name": "Impedora",
+    "contact": {
+      "web": "https://impedora.com"
+    }
+  },
+  "license": "MIT",
+  "resources": {
+    "homepage": "https://impedora.com/board-check/",
+    "Source code": "https://github.com/impedora/kicad-plugin"
+  },
+  "tags": ["signal integrity", "impedance", "drc", "checker", "high speed", "usb", "verification"],
+  "versions": [
+    {
+      "version": "1.0.0",
+      "status": "stable",
+      "kicad_version": "7.0",
+      "kicad_version_max": "10.99"
+    }
+  ]
+}
