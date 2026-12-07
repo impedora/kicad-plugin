@@ -61,6 +61,18 @@ def js(code):
     return r[1] if isinstance(r, tuple) and r[0] else None
 
 
+SAY = "document.querySelector('.say') ? document.querySelector('.say').textContent : ''"
+SUB = "document.querySelector('.sub') ? document.querySelector('.sub').textContent : ''"
+
+
+def ignored_keys():
+    path = board.GetFileName()[:-len('.kicad_pcb')] + '.impedora.json'
+    if not os.path.exists(path):
+        return -1
+    import json
+    return len(json.load(open(path)).get('ignore', []))
+
+
 def bright():
     return sum(1 for t in board.GetTracks() if t.IsBrightened())
 
@@ -84,6 +96,15 @@ steps = [
     lambda: (expect('links and Full report open the browser', any(u.startswith('https://impedora.com') for u in opened) and any(u.startswith('file:') for u in opened)),
              js("document.querySelector('[data-do=again]').click()")),
     lambda: (expect('Check again re-reads the board', js("document.querySelector('.say') && document.querySelector('.say').textContent") == '2 to check' and bright() == 0),
+             js("document.querySelector('[data-ignore]').click()")),
+    lambda: (expect(f'Ignore takes it out of the verdict: {js(SAY)}', js(SAY) == '1 to check'),
+             expect('and saves it next to the board', ignored_keys() == 1),
+             js("document.querySelector('[data-do=again]').click()")),
+    lambda: (expect(f'Check again keeps it ignored: {js(SAY)} ({js(SUB)})', js(SAY) == '1 to check' and 'ignored' in (js(SUB) or '')),
+             js("document.querySelector('[data-restore]').click()")),
+    lambda: (expect(f'Check it again brings it back: {js(SAY)}', js(SAY) == '2 to check' and ignored_keys() == 0),
+             js("document.querySelector('[data-wrong]').click()")),
+    lambda: (expect('Wrong? opens an issue with the finding', any(u.startswith('https://github.com/impedora/board-check/issues/new?') and 'Wrong+finding' in u for u in opened)),
              w.Close()),
     lambda: expect('closing the window clears it', not panel._window),
 ]

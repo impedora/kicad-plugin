@@ -52,7 +52,7 @@ class ImpedoraBoardCheck(pcbnew.ActionPlugin):
             use_panel = False
         if use_panel:
             try:
-                panel.open_panel(_read, _open_in_browser)
+                panel.open_panel(read_with_path, _open_in_browser)
                 return
             except Exception:
                 pass  # The window could not be made: the browser still works.
@@ -61,6 +61,12 @@ class ImpedoraBoardCheck(pcbnew.ActionPlugin):
 
 def _read():
     """The board as it is in the editor: its text, its file name and its project file, if any."""
+    pcb, name, pro, _ = read_with_path()
+    return pcb, name, pro
+
+
+def read_with_path():
+    """As _read, and the board's path on disk ('' for a board never saved)."""
     board = pcbnew.GetBoard()
     path = board.GetFileName()
     name = os.path.basename(path) if path else 'untitled.kicad_pcb'
@@ -71,15 +77,20 @@ def _read():
         if os.path.exists(pro_path):
             with open(pro_path, encoding='utf-8') as f:
                 pro = f.read()
-    return pcb, name, pro
+    return pcb, name, pro, path or ''
 
 
 def _open_in_browser():
     """The full Board check on impedora.com, handed the board by a local page (nothing is uploaded)."""
     try:
-        pcb, name, pro = _read()
+        pcb, name, pro, path = read_with_path()
     except Exception as e:
         wx.MessageBox(f'Could not read the board: {e}\n\nSave it (Ctrl+S) and try again.', 'Impedora Board check', wx.OK | wx.ICON_ERROR)
         return
-    page = write_page(pcb, name, pro)
+    ignores = None
+    ign = path[:-len('.kicad_pcb')] + '.impedora.json' if path.lower().endswith('.kicad_pcb') else ''
+    if ign and os.path.exists(ign):
+        with open(ign, encoding='utf-8') as f:
+            ignores = f.read()
+    page = write_page(pcb, name, pro, ignores=ignores)
     webbrowser.open(pathlib.Path(page).as_uri())

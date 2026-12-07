@@ -5,7 +5,16 @@ Adds an **Impedora Board check** button to KiCad's PCB editor. One click checks 
 - **Signal integrity:** the impedance of every USB, Ethernet, HDMI, PCIe, DDR and RF net (2D field solver, with your stackup and solder mask), length matching and lane skew, via stubs and loss, gaps in the reference plane, return vias, crosstalk.
 - **First-board mistakes:** USB-C CC resistors, crystal placement, buck converter layout, STM32 BOOT0, ESP32 strapping pins, programming access, I2C pull-ups, LED resistors, decoupling.
 
-Unsaved edits are included, and netclass impedance targets are read from the project file. Click a finding to highlight its nets in the editor; KiCad 8 and later also zoom to them. **Check again** re-reads the board after you edit it.
+Unsaved edits are included, and netclass impedance targets are read from the project file.
+
+- **Click a finding** to highlight it in the editor: the parts it names (a chip and its far capacitor), or the tracks of the nets it is about. KiCad 8 and later also scroll to it when it is off screen. **Esc** clears it.
+- **Check again** (**F5**) re-reads the board after you edit it. Big boards check in the background, so the window keeps scrolling.
+- **The fix in numbers:** an off-target pair says the width that hits the target at its gap, on that layer of your stackup, ready for **Board Setup → Net Classes**.
+- **Checked on:** pick your fab's stackup (JLCPCB, PCBWay, AISLER, Multi-CB, OSH Park) when the file has KiCad's default or none.
+- **Ignore** a finding you have accepted, and **Wrong?** opens a GitHub issue with that finding only. The stackup and the ignored findings are kept in `<board>.impedora.json` next to the board, which `npx impedora` and the GitHub Action read too: commit it with the board.
+- **Copy** puts the results on the clipboard as text, for a forum post, an issue or a design review.
+- **Before placement** (no tracks, and no outline or the parts beside it), distance checks such as decoupling and crystal placement wait as notes, so a fresh board is not a list of false alarms.
+- The window opens where you left it.
 
 ## Your board is not uploaded
 
@@ -28,6 +37,10 @@ KiCad 7 to 10. A version for KiCad 11's new plugin system will follow before KiC
 - GitHub Actions: [`impedora/board-check`](https://github.com/marketplace/actions/impedora-board-check)
 
 Findings are estimates from the board file, not a sign-off. Refill zones (**B**) before checking, so the planes are in the board.
+
+## Testing
+
+`tests/test_panel.py` and `tests/test_real_board.py <board>` run the window in a real wx web view with KiCad's own Python module (KiCad 7 to 10), the way KiCad runs it; on Linux under `xvfb-run -a`.
 
 ## Building
 

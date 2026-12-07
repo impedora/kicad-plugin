@@ -1,7 +1,7 @@
 # Board check inside KiCad: a window beside the PCB editor with a web view that runs the checks
 # (web/panel.js, built from Impedora's src/kicad/panel.ts) on the board as it is in the editor. Nothing is
 # sent anywhere. Picking a finding highlights its nets in the editor and, where KiCad's API can
-# (KiCad 8 and later), brings them into view.
+# (FocusOnItem, KiCad 8 and later), scrolls to them when they are off screen. KiCad's Python API cannot zoom.
 import json
 import os
 import tempfile
@@ -42,13 +42,13 @@ def available():
     return _backend() is not None
 
 
-def build_page(pcb, name, pro=None, zoom=True):
-    """The panel's page: the template, the bundled checks and the board, in one file."""
+def build_page(pcb, name, pro=None, zoom=True, ignores=None, can_save=True):
+    """The panel's page: the template, the bundled checks, the board and its ignored findings, in one file."""
     with open(os.path.join(HERE, 'web', 'panel.html'), encoding='utf-8') as f:
         page = f.read()
     with open(os.path.join(HERE, 'web', 'panel.js'), encoding='utf-8') as f:
         script = f.read().replace('</script', '<\\/script')
-    data = json.dumps({'name': name, 'pcb': pcb, 'pro': pro, 'zoom': zoom}).replace('</', '<\\/')
+    data = json.dumps({'name': name, 'pcb': pcb, 'pro': pro, 'zoom': zoom, 'ignores': ignores, 'canSave': can_save}).replace('</', '<\\/')
     return page.replace('/*BOARD*/', data, 1).replace('/*SCRIPT*/', script, 1)
 
 
@@ -88,12 +88,26 @@ def _distance(item, at):
     return (_mm(c.x) - at['x']) ** 2 + (_mm(c.y) - at['y']) ** 2
 
 
-def show(board, nets, at=None):
-    """Brighten a finding's nets (tracks, vias and pads); bring the item nearest its place into view."""
+def show(board, nets, at=None, refs=None, parts=False):
+    """Brighten what a finding is about and scroll to it if it is off screen. A finding about parts (a
+    capacitor too far, a missing pull-up) lights the parts it names and their pads on its nets; a finding
+    about signals lights its nets' tracks, vias and pads. A finding with neither: the footprint at its place."""
     clear(board)
     names = set(nets or [])
+    named = [r for r in (refs or [])]
     hit = []
-    if names:
+    fps = {fp.GetReference(): fp for fp in board.GetFootprints()}
+    if parts and named:
+        for r in named:
+            fp = fps.get(r)
+            if fp is None:
+                continue
+            fp.SetBrightened()
+            hit.append(fp)
+            for p in fp.Pads():
+                if p.GetNetname() in names:
+                    p.SetBrightened()
+    elif names:
         for it in _items(board):
             if isinstance(it, pcbnew.FOOTPRINT):
                 continue
@@ -103,16 +117,21 @@ def show(board, nets, at=None):
                     hit.append(it)
             except Exception:
                 pass
-    elif at:
-        # A finding about a part, with no nets: the footprint at its place.
-        fps = list(board.GetFootprints())
-        if fps:
-            fp = min(fps, key=lambda f: _distance(f, at))
-            fp.SetBrightened()
-            hit.append(fp)
+        for r in named:
+            if r in fps:
+                fps[r].SetBrightened()
+    elif named:
+        for r in named:
+            if r in fps:
+                fps[r].SetBrightened()
+                hit.append(fps[r])
+    elif at and fps:
+        fp = min(fps.values(), key=lambda f: _distance(f, at))
+        fp.SetBrightened()
+        hit.append(fp)
     target = None
     if hit:
-        target = min(hit, key=lambda i: _distance(i, at)) if at else hit[0]
+        target = hit[0] if (parts and named) or not at else min(hit, key=lambda i: _distance(i, at))
     focus = getattr(pcbnew, 'FocusOnItem', None)
     if target is not None and focus is not None:
         try:
@@ -125,6 +144,43 @@ def show(board, nets, at=None):
 
 def can_zoom():
     return hasattr(pcbnew, 'FocusOnItem')
+
+
+# ---- Ignored findings: <board>.impedora.json next to the board (src/boardcheck/ignore.ts) ----
+
+ABOUT = ('Board check settings for this board (impedora.com/board-check): the fab stackup it is checked on, '
+         'and the findings accepted. Delete an entry to check it again.')
+
+
+def ignore_path(board_path):
+    return board_path[:-len('.kicad_pcb')] + '.impedora.json' if board_path.lower().endswith('.kicad_pcb') else ''
+
+
+def read_settings(path):
+    """The file's stackup and ignore list ({} when there is none or it cannot be read)."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else {}
+    except Exception:
+        return {}
+
+
+def read_ignores(path):
+    return [e for e in read_settings(path).get('ignore', []) if isinstance(e, dict) and isinstance(e.get('key'), str)]
+
+
+def write_settings(path, stackup, entries):
+    """The file in the same form the command line and the site write: sorted, one entry per key."""
+    by = {}
+    for e in entries:
+        by[e['key']] = e
+    body = {'impedora': 1, 'about': ABOUT}
+    if stackup:
+        body['stackup'] = stackup
+    body['ignore'] = [by[k] for k in sorted(by)]
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(body, indent=2, ensure_ascii=False) + '\n')
 
 
 # ---- The window ----
@@ -148,8 +204,19 @@ class Panel(wx.Frame):
         self.view.Bind(webview.EVT_WEBVIEW_NEWWINDOW, self.on_new_window)
         self.Bind(wx.EVT_CLOSE, self.on_close)
         self.place(parent)
+        self.Bind(wx.EVT_MOVE, self.remember)
+        self.Bind(wx.EVT_SIZE, self.remember)
 
     def place(self, parent):
+        cfg = wx.Config('ImpedoraBoardCheck')
+        if cfg.HasEntry('w'):
+            x, y, w, h = (cfg.ReadInt(k) for k in ('x', 'y', 'w', 'h'))
+            # Only where a screen still is (a laptop off its second monitor).
+            if w >= 300 and h >= 300 and wx.Display.GetFromPoint(wx.Point(x + 40, y + 20)) != wx.NOT_FOUND:
+                self.SetSize(w, h)
+                self.SetPosition((x, y))
+                self.SetMinSize((340, 360))
+                return
         if parent:
             px, py = parent.GetPosition()
             pw, ph = parent.GetSize()
@@ -160,15 +227,29 @@ class Panel(wx.Frame):
             self.SetSize(440, 720)
         self.SetMinSize((340, 360))
 
+    def remember(self, e):
+        e.Skip()
+        if self.IsIconized() or self.IsMaximized():
+            return
+        cfg = wx.Config('ImpedoraBoardCheck')
+        (x, y), (w, h) = self.GetPosition(), self.GetSize()
+        for k, v in (('x', x), ('y', y), ('w', w), ('h', h)):
+            cfg.WriteInt(k, v)
+
     def check(self):
         """Read the board as it is in the editor and load it into the page."""
         try:
-            pcb, name, pro = self.read_board()
+            pcb, name, pro, path = self.read_board()
         except Exception as e:
             wx.MessageBox(f'Could not read the board: {e}\n\nSave it (Ctrl+S) and try again.', TITLE, wx.OK | wx.ICON_ERROR, self)
             return
+        self.ignore_file = ignore_path(path) if path else ''
+        ignores = None
+        if self.ignore_file and os.path.exists(self.ignore_file):
+            with open(self.ignore_file, encoding='utf-8') as f:
+                ignores = f.read()
         with open(self.page, 'w', encoding='utf-8') as f:
-            f.write(build_page(pcb, name, pro, can_zoom()))
+            f.write(build_page(pcb, name, pro, can_zoom(), ignores, bool(self.ignore_file)))
         self.view.LoadURL(pathlib_uri(self.page))
 
     def on_message(self, text):
@@ -179,7 +260,7 @@ class Panel(wx.Frame):
         what = m.get('do')
         board = pcbnew.GetBoard()
         if what == 'show':
-            show(board, m.get('nets'), m.get('at'))
+            show(board, m.get('nets'), m.get('at'), m.get('refs'), bool(m.get('parts')))
         elif what == 'clear':
             clear(board)
             pcbnew.Refresh()
@@ -188,6 +269,34 @@ class Panel(wx.Frame):
             wx.CallAfter(self.check)
         elif what == 'full':
             self.open_full()
+        elif what in ('ignore', 'unignore', 'stackup'):
+            if not getattr(self, 'ignore_file', ''):
+                return
+            settings = read_settings(self.ignore_file)
+            stackup = settings.get('stackup') if isinstance(settings.get('stackup'), str) else None
+            entries = read_ignores(self.ignore_file)
+            if what == 'stackup':
+                stackup = str(m.get('name') or '') or None
+            else:
+                entries = [e for e in entries if e.get('key') != m.get('key')]
+            if what == 'ignore':
+                import datetime
+                entries.append({'key': str(m.get('key')), 'title': str(m.get('title', '')), 'date': datetime.date.today().isoformat()})
+            # Nothing chosen and nothing ignored: leave no file behind that was never there.
+            if not stackup and not entries and not os.path.exists(self.ignore_file):
+                return
+            try:
+                write_settings(self.ignore_file, stackup, entries)
+            except Exception as e:
+                wx.MessageBox(f'Could not save {os.path.basename(self.ignore_file)}: {e}', TITLE, wx.OK | wx.ICON_WARNING, self)
+        elif what == 'copy':
+            text = str(m.get('text', ''))
+            if text and wx.TheClipboard.Open():
+                try:
+                    wx.TheClipboard.SetData(wx.TextDataObject(text))
+                    wx.TheClipboard.Flush()
+                finally:
+                    wx.TheClipboard.Close()
         elif what == 'link':
             url = str(m.get('url', ''))
             if url.startswith('https://'):

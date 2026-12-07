@@ -66,7 +66,7 @@ go.addEventListener('click', () => {{
   // Answer every time the tab asks, so reloading the Board check tab gets the board again.
   window.addEventListener('message', (e) => {{
     if (e.source !== tab || e.origin !== SITE || !e.data || e.data.type !== 'impedora-ready') return;
-    tab.postMessage({{ type: 'impedora-board', name: NAME, pcb: board.pcb, pro: board.pro }}, SITE);
+    tab.postMessage({{ type: 'impedora-board', name: NAME, pcb: board.pcb, pro: board.pro, ignores: board.ignores }}, SITE);
     state.textContent = 'Sent to Board check. Keep this tab open if you want to reload the check there.';
   }});
 }});
@@ -80,9 +80,9 @@ def _size(n):
     return f'{n / 1e6:.1f} MB' if n >= 1e6 else f'{max(1, round(n / 1e3))} kB'
 
 
-def build_page(pcb_text, name, pro_text=None, site=SITE):
+def build_page(pcb_text, name, pro_text=None, site=SITE, ignores=None):
     """The hand-off page for one board: its text (and the project file's, for netclass targets), gzip and base64."""
-    data = base64.b64encode(gzip.compress(json.dumps({'pcb': pcb_text, 'pro': pro_text}).encode('utf-8'), 6)).decode('ascii')
+    data = base64.b64encode(gzip.compress(json.dumps({'pcb': pcb_text, 'pro': pro_text, 'ignores': ignores}).encode('utf-8'), 6)).decode('ascii')
     # json.dumps for values inside <script>, with "</" broken up so a name can never close the tag.
     js = lambda v: json.dumps(v).replace('</', '<\\/')
     return PAGE.format(
@@ -92,9 +92,9 @@ def build_page(pcb_text, name, pro_text=None, site=SITE):
     )
 
 
-def write_page(pcb_text, name, pro_text=None, site=SITE):
+def write_page(pcb_text, name, pro_text=None, site=SITE, ignores=None):
     """Write the hand-off page to the temp folder (one file, replaced each time) and return its path."""
     path = os.path.join(tempfile.gettempdir(), 'impedora-board-check.html')
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(build_page(pcb_text, name, pro_text, site))
+        f.write(build_page(pcb_text, name, pro_text, site, ignores))
     return path

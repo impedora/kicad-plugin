@@ -2,7 +2,7 @@
   "$schema": "https://go.kicad.org/pcm/schemas/v1",
   "name": "Impedora Board check",
   "description": "Check impedance, return paths, via stubs and first-board mistakes, inside KiCad",
-  "description_full": "Adds an Impedora Board check button to the PCB editor. One click checks the board as it is in the editor, unsaved edits included, in a window beside it. The checks run inside KiCad and work offline: nothing is uploaded.\n\nIt checks what passes DRC but can still stop a board working:\n- Signal integrity: the impedance of every USB, Ethernet, HDMI, PCIe, DDR and RF net with a 2D field solver (your stackup and solder mask), length matching and lane skew, via stubs and loss, gaps in the reference plane, return vias, crosstalk.\n- First-board mistakes: USB-C CC resistors, crystal placement, buck converter layout, STM32 BOOT0, ESP32 strapping pins, programming access, I2C pull-ups, LED resistors, decoupling.\n\nClick a finding to highlight its nets in the editor (and zoom to them on KiCad 8 and later). Netclass impedance targets are read from the project file. Full report opens the board on impedora.com with the board view and the fast-net list. Where KiCad has no web view (some Linux packages, KiCad 7 on Windows), the button opens impedora.com instead.",
+  "description_full": "Adds an Impedora Board check button to the PCB editor. One click checks the board as it is in the editor, unsaved edits included, in a window beside it. The checks run inside KiCad and work offline: nothing is uploaded.\n\nIt checks what passes DRC but can still stop a board working:\n- Signal integrity: the impedance of every USB, Ethernet, HDMI, PCIe, DDR and RF net with a 2D field solver (your stackup and solder mask), length matching and lane skew, via stubs and loss, gaps in the reference plane, return vias, crosstalk.\n- First-board mistakes: USB-C CC resistors, crystal placement, buck converter layout, STM32 BOOT0, ESP32 strapping pins, programming access, I2C pull-ups, LED resistors, decoupling.\n\nClick a finding to highlight it in the editor: the parts it names, or its nets' tracks; KiCad 8 and later also scroll to it when it is off screen. Off-target impedance comes with the width that hits the target, ready for KiCad's netclass settings. Pick your fab's stackup (JLCPCB, PCBWay, AISLER, Multi-CB, OSH Park) to check against it. Ignore a finding you have accepted, or tell us it is wrong in one click. Check again (F5) after an edit; Copy puts the results on the clipboard for a forum post or a design review. Before the parts are placed, distance checks wait as notes. Netclass impedance targets are read from the project file. Full report opens the board on impedora.com with the board view and the fast-net list. Where KiCad has no web view (some Linux packages, KiCad 7 on Windows), the button opens impedora.com instead.",
   "identifier": "com.impedora.board-check",
   "type": "plugin",
   "author": {
@@ -27,7 +27,7 @@
   ],
   "versions": [
     {
-      "version": "1.1.2",
+      "version": "1.2.0",
       "status": "stable",
       "kicad_version": "7.0",
       "kicad_version_max": "10.99"
