@@ -24,8 +24,15 @@ The checks run inside KiCad, in its built-in web view, and work offline. The plu
 
 ## Install
 
-- **KiCad's Plugin and Content Manager:** search for *Impedora*. *(Once listed.)*
-- **From a file:** download `impedora-board-check-<version>.zip` from [Releases](https://github.com/impedora/kicad-plugin/releases), then in KiCad open **Plugin and Content Manager → Install from File…** and pick the zip.
+**From Impedora's repository (gets updates):**
+
+1. In KiCad, open **Plugin and Content Manager**.
+2. Click **Manage…** next to the repository list, click **+**, paste `https://impedora.com/kicad/repository.json`, then **OK** and **Save**.
+3. Pick **Impedora** in the repository list, click **Install** on *Impedora Board check*, then **Apply Pending Changes**.
+
+New versions then show up under **Updates**, like any other add-on.
+
+**From a file:** download `impedora-board-check-<version>.zip` from [Releases](https://github.com/impedora/kicad-plugin/releases), then in KiCad open **Plugin and Content Manager → Install from File…** and pick the zip.
 
 Then open a board in the PCB editor and click the Impedora button on the top toolbar (or **Tools → External Plugins → Impedora Board check**).
 
