@@ -104,7 +104,7 @@ steps = [
              js("document.querySelector('[data-restore]').click()")),
     lambda: (expect(f'Check it again brings it back: {js(SAY)}', js(SAY) == '2 to check' and ignored_keys() == 0),
              js("document.querySelector('[data-wrong]').click()")),
-    lambda: (expect('Wrong? opens an issue with the finding', any(u.startswith('https://github.com/impedora/board-check/issues/new?') and 'Wrong+finding' in u for u in opened)),
+    lambda: (expect('Wrong? opens an issue with the rule only, no board names', any(u.startswith('https://github.com/impedora/board-check/issues/new?') and 'Wrong+finding' in u for u in opened) and not any('USB_D' in u for u in opened if 'issues/new' in u)),
              w.Close()),
     lambda: expect('closing the window clears it', not panel._window),
 ]

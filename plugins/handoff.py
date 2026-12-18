@@ -9,6 +9,7 @@ import gzip
 import html
 import json
 import os
+import re
 import tempfile
 
 SITE = os.environ.get('IMPEDORA_URL', 'https://impedora.com').rstrip('/')
@@ -66,7 +67,7 @@ go.addEventListener('click', () => {{
   // Answer every time the tab asks, so reloading the Board check tab gets the board again.
   window.addEventListener('message', (e) => {{
     if (e.source !== tab || e.origin !== SITE || !e.data || e.data.type !== 'impedora-ready') return;
-    tab.postMessage({{ type: 'impedora-board', name: NAME, pcb: board.pcb, pro: board.pro, ignores: board.ignores }}, SITE);
+    tab.postMessage({{ type: 'impedora-board', name: NAME, pcb: board.pcb, pro: board.pro, ignores: board.ignores, sch: board.sch }}, SITE);
     state.textContent = 'Sent to Board check. Keep this tab open if you want to reload the check there.';
   }});
 }});
@@ -76,13 +77,51 @@ go.addEventListener('click', () => {{
 """
 
 
+def schematic_files(path, pcb_text):
+    """The schematic next to a board that carries no pin names (a KiCad 5 board): its sheets, symbol cache and
+    project libraries, and the netlist named after the board, for Board check to read pin names from."""
+    if not path or 'pinfunction' in pcb_text:
+        return []
+    folder = os.path.dirname(path)
+    out, seen, total = [], set(), [0]
+
+    def add(p):
+        p = os.path.normpath(p)
+        if p in seen or len(out) >= 400:
+            return
+        seen.add(p)
+        try:
+            if not os.path.isfile(p) or os.path.getsize(p) > 50e6 or total[0] > 80e6:
+                return
+            with open(p, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        except OSError:
+            return
+        total[0] += len(text)
+        out.append({'name': os.path.basename(p), 'text': text})
+        if p.lower().endswith(('.sch', '.kicad_sch')):
+            for m in re.finditer(r'"([^"\n]+\.(?:kicad_sch|sch))"', text, re.I):
+                add(os.path.join(os.path.dirname(p), m.group(1)))
+
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    for n in names:
+        if n.lower().endswith(('.sch', '.kicad_sch', '.lib')):
+            add(os.path.join(folder, n))
+    add(os.path.splitext(path)[0] + '.net')
+    return out
+
+
 def _size(n):
     return f'{n / 1e6:.1f} MB' if n >= 1e6 else f'{max(1, round(n / 1e3))} kB'
 
 
-def build_page(pcb_text, name, pro_text=None, site=SITE, ignores=None):
-    """The hand-off page for one board: its text (and the project file's, for netclass targets), gzip and base64."""
-    data = base64.b64encode(gzip.compress(json.dumps({'pcb': pcb_text, 'pro': pro_text, 'ignores': ignores}).encode('utf-8'), 6)).decode('ascii')
+def build_page(pcb_text, name, pro_text=None, site=SITE, ignores=None, sch=None):
+    """The hand-off page for one board: its text (and the project file's, for netclass targets; the schematic's,
+    for pin names on a KiCad 5 board), gzip and base64."""
+    data = base64.b64encode(gzip.compress(json.dumps({'pcb': pcb_text, 'pro': pro_text, 'ignores': ignores, 'sch': sch or None}).encode('utf-8'), 6)).decode('ascii')
     # json.dumps for values inside <script>, with "</" broken up so a name can never close the tag.
     js = lambda v: json.dumps(v).replace('</', '<\\/')
     return PAGE.format(
@@ -92,9 +131,9 @@ def build_page(pcb_text, name, pro_text=None, site=SITE, ignores=None):
     )
 
 
-def write_page(pcb_text, name, pro_text=None, site=SITE, ignores=None):
+def write_page(pcb_text, name, pro_text=None, site=SITE, ignores=None, sch=None):
     """Write the hand-off page to the temp folder (one file, replaced each time) and return its path."""
     path = os.path.join(tempfile.gettempdir(), 'impedora-board-check.html')
     with open(path, 'w', encoding='utf-8') as f:
-        f.write(build_page(pcb_text, name, pro_text, site, ignores))
+        f.write(build_page(pcb_text, name, pro_text, site, ignores, sch))
     return path

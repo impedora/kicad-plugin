@@ -15,6 +15,10 @@ BOARD = os.path.join(tempfile.mkdtemp(prefix='impedora-real-'), os.path.basename
 shutil.copy(_src, BOARD)
 if os.path.exists(_src[:-len('.kicad_pcb')] + '.kicad_pro'):
     shutil.copy(_src[:-len('.kicad_pcb')] + '.kicad_pro', BOARD[:-len('.kicad_pcb')] + '.kicad_pro')
+# And the schematic beside it, which the window reads pin names from when the board has none (KiCad 5).
+for _n in os.listdir(os.path.dirname(_src)):
+    if _n.lower().endswith(('.sch', '.kicad_sch', '.lib', '.net')):
+        shutil.copy(os.path.join(os.path.dirname(_src), _n), os.path.join(os.path.dirname(BOARD), _n))
 ROOT = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, ROOT)
 
@@ -93,7 +97,13 @@ def step2():
     if state['part']:
         title = state['part'].split('|', 2)[2]
         refs = bright_refs()
+        # The first part the finding names: its title starts with it, or (a note about several) its detail lists them.
+        import re
         first = title.split()[0].rstrip(':,')
+        if not re.match(r'^[A-Z]+\d+$', first):
+            detail = js(f"(function(){{var b=document.querySelector('[data-pick=\"{state['part'].split('|')[0]}\"]');var li=b&&b.closest('li');var d=li&&li.querySelector('p');return d?d.textContent:'';}})()")
+            m = re.search(r'\b([A-Z]+\d+)\b', detail or '')
+            first = m.group(1) if m else first
         expect(f'a part finding lights the parts it names: "{title[:60]}" -> {refs}, tracks {bright_tracks()}', first in refs and bright_tracks() == 0)
         expect('and scrolls to the part it is about', bool(focused) and isinstance(focused[-1], pcbnew.FOOTPRINT) and focused[-1].GetReference() == first)
     else:
@@ -111,7 +121,8 @@ def step2():
 
 def step3():
     if state['sig']:
-        expect(f'a signal finding lights its tracks ({bright_tracks()})', bright_tracks() > 0)
+        # A board with no tracks yet (placed, not routed) has nothing to light.
+        expect(f'a signal finding lights its tracks ({bright_tracks()})', bright_tracks() > 0 or not len(pcbnew.GetBoard().GetTracks()))
     js("document.querySelector('[data-do=copy]').click()")
     wx.CallLater(1000, step4)
 

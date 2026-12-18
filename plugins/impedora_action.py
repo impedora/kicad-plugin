@@ -13,7 +13,7 @@ import webbrowser
 import pcbnew
 import wx
 
-from .handoff import write_page
+from .handoff import schematic_files, write_page
 
 
 def _board_text(board):
@@ -92,5 +92,5 @@ def _open_in_browser():
     if ign and os.path.exists(ign):
         with open(ign, encoding='utf-8') as f:
             ignores = f.read()
-    page = write_page(pcb, name, pro, ignores=ignores)
+    page = write_page(pcb, name, pro, ignores=ignores, sch=schematic_files(path, pcb))
     webbrowser.open(pathlib.Path(page).as_uri())

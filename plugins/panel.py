@@ -10,6 +10,8 @@ import webbrowser
 import pcbnew
 import wx
 
+from .handoff import schematic_files
+
 try:
     import wx.html2 as webview
 except Exception:  # KiCad built without wxWebView (some Linux packages): the plugin opens the browser instead.
@@ -42,13 +44,13 @@ def available():
     return _backend() is not None
 
 
-def build_page(pcb, name, pro=None, zoom=True, ignores=None, can_save=True):
+def build_page(pcb, name, pro=None, zoom=True, ignores=None, can_save=True, sch=None):
     """The panel's page: the template, the bundled checks, the board and its ignored findings, in one file."""
     with open(os.path.join(HERE, 'web', 'panel.html'), encoding='utf-8') as f:
         page = f.read()
     with open(os.path.join(HERE, 'web', 'panel.js'), encoding='utf-8') as f:
         script = f.read().replace('</script', '<\\/script')
-    data = json.dumps({'name': name, 'pcb': pcb, 'pro': pro, 'zoom': zoom, 'ignores': ignores, 'canSave': can_save}).replace('</', '<\\/')
+    data = json.dumps({'name': name, 'pcb': pcb, 'pro': pro, 'zoom': zoom, 'ignores': ignores, 'canSave': can_save, 'sch': sch or None}).replace('</', '<\\/')
     return page.replace('/*BOARD*/', data, 1).replace('/*SCRIPT*/', script, 1)
 
 
@@ -249,7 +251,7 @@ class Panel(wx.Frame):
             with open(self.ignore_file, encoding='utf-8') as f:
                 ignores = f.read()
         with open(self.page, 'w', encoding='utf-8') as f:
-            f.write(build_page(pcb, name, pro, can_zoom(), ignores, bool(self.ignore_file)))
+            f.write(build_page(pcb, name, pro, can_zoom(), ignores, bool(self.ignore_file), schematic_files(path, pcb)))
         self.view.LoadURL(pathlib_uri(self.page))
 
     def on_message(self, text):

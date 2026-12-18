@@ -1,0 +1,14 @@
+{
+  "name": "impedora-kicad-plugin",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "build": "node build-panel.mjs",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3"
+  }
+}
