@@ -1,9 +1,9 @@
 /**
  * Closed-form stand-ins for Impedora's field solver and via model, for the open-source KiCad plugin.
  *
- * The plugin build (scripts/kicad-panel.mjs) points Board check's imports of the solver modules
- * (physics/traceModel, physics/traceLoss, physics/fieldSolver2d, physics/viaModel) here, so the plugin
- * ships with published textbook formulas and no solver code. The website keeps the field solver.
+ * Board check imports physics/traceModel, physics/traceLoss, physics/fieldSolver2d and physics/viaModel.
+ * In the plugin those four files are one-line re-exports of this module, so the plugin runs published
+ * textbook formulas. impedora.com runs Impedora's field solver behind the same imports.
  *
  * Formulas:
  *  - Microstrip: Hammerstad-Jensen (1980), through physics/microstrip.

@@ -19,10 +19,15 @@ out = os.path.join(HERE, 'dist', f'impedora-board-check-{version}.zip')
 files = ['metadata.json', 'plugins/__init__.py', 'plugins/impedora_action.py', 'plugins/panel.py', 'plugins/handoff.py',
          'plugins/web/panel.html', 'plugins/web/panel.js', 'plugins/icon.png', 'resources/icon.png']
 install = 0
+# A fixed date and mode in every entry, so the same files always make the same zip and the same sha256.
 with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
     for f in files:
-        z.write(os.path.join(HERE, f), f)
-        install += os.path.getsize(os.path.join(HERE, f))
+        data = open(os.path.join(HERE, f), 'rb').read()
+        info = zipfile.ZipInfo(f, date_time=(1980, 1, 1, 0, 0, 0))
+        info.external_attr = 0o644 << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        z.writestr(info, data, compresslevel=9)
+        install += len(data)
 data = open(out, 'rb').read()
 entry = dict(meta['versions'][0], download_url=f'https://github.com/impedora/kicad-plugin/releases/download/v{version}/impedora-board-check-{version}.zip',
              download_sha256=hashlib.sha256(data).hexdigest(), download_size=len(data), install_size=install)

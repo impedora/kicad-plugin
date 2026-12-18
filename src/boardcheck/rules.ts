@@ -1,6 +1,7 @@
 /**
  * Board check rules: each one reads the board (board.ts) and the confirmed intent (intent.ts) and
- * returns findings. The numbers come from Impedora's own solvers, the same ones the calculator pages use.
+ * returns findings. The numbers come from the trace and via models in physics/: Impedora's field solver on
+ * impedora.com, and published closed-form models (kicad/openPhysics.ts) in the open-source KiCad plugin.
  */
 import { traceWidths } from './widths';
 import type { Board, Pad, Part, Pt, Track, Via } from './board';
@@ -461,7 +462,7 @@ function groundBeside(onGround: (q: Pt) => boolean, q: Pt, n: Pt, w: number, rea
 
 /**
  * Rule 1b: the impedance of single-ended fast nets (RF lines, DDR data, address and command, and any net
- * in a single-ended netclass) on every layer and width they run at, from the 2D field solver with the
+ * in a single-ended netclass) on every layer and width they run at, from the trace model with the
  * solder mask and any ground pour beside the trace (coplanar ground). Nets with the same geometry and
  * result are reported together.
  */
@@ -1362,7 +1363,7 @@ export function pourStitching(b: Board): Finding[] {
 
 // ---------- rule 10: power integrity ----------
 
-/** Inductance per mm (nH) of a trace of a width on a layer over its plane, from the field solver: Z0·√εeff / c. */
+/** Inductance per mm (nH) of a trace of a width on a layer over its plane, from the trace model: Z0·√εeff / c. */
 function lineInductance(b: Board): (layer: string, w: number) => number {
   const { layers } = boardLayers(b);
   const memo = new Map<string, number>();
@@ -1412,7 +1413,7 @@ function padRoute(b: Board, layer: string, pad: Pad, to?: Part): { d: number; w:
  * How each decoupling capacitor reaches its planes. A capacitor's mounting inductance (its pads, the trace
  * to each via and the vias) dominates its own ESL (Intel's PDN guide: 0.5 to 3.5 nH, by size and layout;
  * TI's AM65x PDN guide asks for vias at the pads, or in them). The trace from a pad to its via, or to the
- * IC's pin when it goes there directly, is solved with the 2D field solver as a line over the plane below
+ * IC's pin when it goes there directly, is solved with the trace model as a line over the plane below
  * it: L = Z0·√εeff / c per metre. A check when it adds more than 1 nH on a capacitor of an IC on a fast net
  * or with 49 pins or more, about as much as a whole good mounting.
  */
@@ -1451,7 +1452,7 @@ export function capMounting(b: Board, intent?: Intent): Finding[] {
     out.push({
       rule: 'pdn', severity: b.stackupFrom === 'assumed' ? 'info' : 'warn',
       title: `${w.ic} ${base(w.net)}: ${w.ref} reaches its via through ${w.len.toFixed(1)} mm of trace (+${w.nh.toFixed(1)} nH)`,
-      detail: `${g.length === 1 ? w.ref : `${g.length} of its capacitors, worst ${w.ref},`} ${g.length === 1 ? 'connects' : 'connect'} to the plane through a trace: ${w.len.toFixed(1)} mm of ${w.w.toFixed(2)} mm on ${w.layer}, which the field solver puts at ${w.nh.toFixed(1)} nH. A whole capacitor mounting is 0.5 to 3.5 nH (Intel's PDN guide), so this trace alone can double the inductance between the capacitor and ${w.ic}, and it stops supplying fast current edges. Put the vias at the pads, or in them (TI's PDN guide), with short wide traces.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`,
+      detail: `${g.length === 1 ? w.ref : `${g.length} of its capacitors, worst ${w.ref},`} ${g.length === 1 ? 'connects' : 'connect'} to the plane through a trace: ${w.len.toFixed(1)} mm of ${w.w.toFixed(2)} mm on ${w.layer}, which works out to ${w.nh.toFixed(1)} nH over the plane below it. A whole capacitor mounting is 0.5 to 3.5 nH (Intel's PDN guide), so this trace alone can double the inductance between the capacitor and ${w.ic}, and it stops supplying fast current edges. Put the vias at the pads, or in them (TI's PDN guide), with short wide traces.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`,
       nets: [w.net], layer: w.layer, at: w.at,
     });
   }
@@ -1521,7 +1522,7 @@ const TVS_PART = /ESD|TVS|TPD\d|PESD|USBLC|RCLAMP|SP0[0-9]|SP3\d{3}|PRTR|IP4\d{3
  * from the connector, and minimise the inductance from the TVS to ground, since an IEC 61000-4-2 8 kV
  * strike rises at about 30 A in 0.8 ns and every nanohenry then adds V = L·di/dt, some 37 V, on top of the
  * diode's clamp. Distances are along the copper, across series parts; the ground path is the trace from the
- * diode's ground pin to its via, solved with the field solver.
+ * diode's ground pin to its via, solved with the trace model.
  */
 export function esdPlacement(b: Board): Finding[] {
   const out: Finding[] = [];
@@ -1568,7 +1569,7 @@ export function esdPlacement(b: Board): Finding[] {
     if (gw && gw.nh >= 1) out.push({
       rule: 'esd', severity: b.stackupFrom === 'assumed' ? 'info' : 'warn',
       title: `${d.ref}: ${gw.d.toFixed(1)} mm of trace to its ground via (+${gw.nh.toFixed(1)} nH)`,
-      detail: `${d.ref} (${d.value}) reaches ground through ${gw.d.toFixed(1)} mm of ${gw.w.toFixed(2)} mm trace on ${layer}, ${gw.nh.toFixed(1)} nH by the field solver. An IEC 61000-4-2 8 kV strike rises at about 30 A in 0.8 ns (TI), so that inductance adds about ${(gw.nh * 37.5).toFixed(0)} V to the diode's clamp voltage at the protected pin. Put a ground via at the diode's ground pad, or in it.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`,
+      detail: `${d.ref} (${d.value}) reaches ground through ${gw.d.toFixed(1)} mm of ${gw.w.toFixed(2)} mm trace on ${layer}, about ${gw.nh.toFixed(1)} nH. An IEC 61000-4-2 8 kV strike rises at about 30 A in 0.8 ns (TI), so that inductance adds about ${(gw.nh * 37.5).toFixed(0)} V to the diode's clamp voltage at the protected pin. Put a ground via at the diode's ground pad, or in it.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`,
       nets: [], layer, at: gw.at,
     });
   }
@@ -1662,7 +1663,7 @@ export function ddrRole(n: string): { kind: 'dq' | 'dm' | 'ca'; i: number } | nu
 /**
  * DDR delay matching, in time: each byte lane's DQ and DM against its DQS, and each address, command and
  * control line against CK, at every memory chip. Delays are the routed length (via barrels included) times
- * √εeff / c for the layer it is on, from the field solver (Intel and TI both ask for matching in time, not
+ * √εeff / c for the layer it is on, from the trace model (Intel and TI both ask for matching in time, not
  * length). Limits differ widely between controllers (Intel's DDR4 guide: DQ to DQS within ±3.5 ps and
  * address to CK within ±20 ps; Micron and Intel for DDR3: DQ to DQS within 20 ps; AMD's Versal, with
  * per-bit deskew: ±100 ps), so a check is over 20 ps and a fix over 100 ps, past what any of them allows.
@@ -1674,7 +1675,7 @@ export function ddrMatching(b: Board, intent: Intent): Finding[] {
   if (!dram.length) return out;
   const { layers } = boardLayers(b);
   const quiet = (n: string) => GND.test(base(n)) || isPower(base(n));
-  // √εeff per layer, from the field solver at the median width of the layer's DDR traces.
+  // √εeff per layer, from the trace model at the median width of the layer's DDR traces.
   const eeffOn = new Map<string, number>();
   const eeff = (layer: string, w: number) => {
     if (eeffOn.has(layer)) return eeffOn.get(layer)!;
@@ -1725,7 +1726,7 @@ export function ddrMatching(b: Board, intent: Intent): Finding[] {
         out.push({
           rule: 'ddr', severity: sev,
           title: `${u.ref} byte ${k}: ${base(wn)} ${worst >= 0 ? '+' : ''}${worst.toFixed(0)} ps from ${base(s.p).replace(/_?(P|T|\+)$/, '')}`,
-          detail: `The worst of ${members.length} data and mask lines in the byte against its strobe, in time (√εeff of each layer from the field solver, via barrels included): ${(worst / psPerMm(wn)).toFixed(1)} mm of difference. ${sev === 'pass' ? 'Within 20 ps (Micron and Intel for DDR3).' : sev === 'warn' ? 'Over 20 ps, the DDR3 limit from Micron and Intel.' : 'Over 100 ps, past even a controller with per-bit deskew (AMD Versal: ±100 ps).'} Controllers differ a lot: Intel's DDR4 guide asks for ±3.5 ps and TI's AM62x for 2 ps, so match to your controller's own guide.`,
+          detail: `The worst of ${members.length} data and mask lines in the byte against its strobe, in time (√εeff of each layer from its stackup, via barrels included): ${(worst / psPerMm(wn)).toFixed(1)} mm of difference. ${sev === 'pass' ? 'Within 20 ps (Micron and Intel for DDR3).' : sev === 'warn' ? 'Over 20 ps, the DDR3 limit from Micron and Intel.' : 'Over 100 ps, past even a controller with per-bit deskew (AMD Versal: ±100 ps).'} Controllers differ a lot: Intel's DDR4 guide asks for ±3.5 ps and TI's AM62x for 2 ps, so match to your controller's own guide.`,
           nets: [wn, s.p, s.n], at: u.pads.find((q) => q.net === wn)?.at,
         });
       });
@@ -2239,7 +2240,7 @@ export function crosstalk(b: Board, intent: Intent): Finding[] {
   const opposite = (a: DiffPair, v: DiffPair) => { const da = dir(a), dv = dir(v); return !!da && !!dv && OPP[da] === dv; };
   // Far end, outer layers: the even and odd modes of two traces travel at different speeds over a plane
   // with air above (between two planes they do not), and the noise is half the difference in delay over
-  // the aggressor's rise time. The delay difference per mm, from the 2D field solver with the solder mask,
+  // the aggressor's rise time. The delay difference per mm, from the trace model with the solder mask,
   // at edge gaps of 0.5, 1, 2 and 4 heights, per layer and width; interpolated in its logarithm.
   const FX = [0.5, 1, 2, 4];
   const fext = FEXT_TABLES, fextBy = new Map<string, number[]>();
@@ -2400,7 +2401,7 @@ export function crosstalk(b: Board, intent: Intent): Finding[] {
 /**
  * Broadside coupling: a fast pair on an inner layer with a signal on the next copper layer running right
  * over or under it, and no pour between them there. Two signal layers closer to each other than to their
- * planes couple strongly; the 2D solver here models one layer at a time, so this is a check on the
+ * planes couple strongly; the trace model models one layer at a time, so this is a check on the
  * geometry rather than a percentage: layers under 0.5 mm apart, for half the length that matters at the
  * pair's speed or more (at least 3 mm), laterally within the layer spacing plus the trace width.
  */

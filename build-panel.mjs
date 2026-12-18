@@ -7,6 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const panelOptions = (dir, version) => ({
+  // Paths in the bundle's comments are relative to this folder, so the build is the same from anywhere.
+  absWorkingDir: dir,
   entryPoints: [path.join(dir, 'src/kicad/panel.ts')],
   outfile: path.join(dir, 'plugins/web/panel.js'),
   // es2019 and an IIFE: older WebKitGTK and the WebKit in KiCad's macOS build run it as one inline script.
