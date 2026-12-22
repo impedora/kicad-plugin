@@ -1,5 +1,7 @@
 # Impedora Board check for KiCad
 
+![Board check in KiCad, flagging the HDMI pairs on an earlier revision of the open-source MNT Reform Next motherboard](docs/board-check.png)
+
 A one-click check for KiCad's PCB editor. It finds what passes DRC but can still stop a board working: wrong impedance, broken return paths, via stubs, and the usual first-board mistakes. It runs inside KiCad, works offline, and your board is never uploaded.
 
 KiCad 7 to 10. Free and open source (GPL-3.0).
