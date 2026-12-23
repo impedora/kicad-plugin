@@ -25,6 +25,18 @@ function segDist(p: Pt, q: Pt, a: Pt, c: Pt): number {
   return Math.min(pt(p, a, c), pt(q, a, c), pt(a, p, q), pt(c, p, q));
 }
 
+/** The point of track a–c nearest the edge segment: where the finding is marked. */
+function closestOn(a: Pt, c: Pt, [e0, e1]: [Pt, Pt]): Pt {
+  const on = (x: Pt, s: Pt, e: Pt) => {
+    const dx = e.x - s.x, dy = e.y - s.y, l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((x.x - s.x) * dx + (x.y - s.y) * dy) / l)) : 0;
+    return { x: s.x + t * dx, y: s.y + t * dy };
+  };
+  const cands = [a, c, on(e0, a, c), on(e1, a, c)];
+  const dist = (p: Pt) => { const q = on(p, e0, e1); return Math.hypot(p.x - q.x, p.y - q.y); };
+  return cands.reduce((m, p) => (dist(p) < dist(m) ? p : m));
+}
+
 export function fabLimits(b: Board): Finding[] {
   const out: Finding[] = [];
   if (b.unplaced || (b.stackupName && !/JLC/i.test(b.stackupName))) return out;
@@ -56,9 +68,9 @@ export function fabLimits(b: Board): Finding[] {
   if (edges.length) {
     const close: { d: number; net: string; at: Pt }[] = [];
     for (const t of b.tracks) {
-      let d = Infinity;
-      for (const [a, c] of edges) d = Math.min(d, segDist(t.a, t.b, a, c) - t.w / 2);
-      if (d < JLC.edge - 1e-4) close.push({ d, net: t.net, at: t.a });
+      let d = Infinity, near: [Pt, Pt] | undefined;
+      for (const [a, c] of edges) { const e = segDist(t.a, t.b, a, c) - t.w / 2; if (e < d) { d = e; near = [a, c]; } }
+      if (d < JLC.edge - 1e-4) close.push({ d, net: t.net, at: closestOn(t.a, t.b, near!) });
     }
     if (close.length) {
       const c = close.reduce((m, x) => (x.d < m.d ? x : m));

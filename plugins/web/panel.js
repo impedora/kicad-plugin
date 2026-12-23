@@ -4436,6 +4436,19 @@
     if (cross(a, c, p) * cross(a, c, q) < 0 && cross(p, q, a) * cross(p, q, c) < 0) return 0;
     return Math.min(pt2(p, a, c), pt2(q, a, c), pt2(a, p, q), pt2(c, p, q));
   }
+  function closestOn(a, c, [e0, e1]) {
+    const on3 = (x, s, e) => {
+      const dx = e.x - s.x, dy = e.y - s.y, l = dx * dx + dy * dy;
+      const t = l ? Math.max(0, Math.min(1, ((x.x - s.x) * dx + (x.y - s.y) * dy) / l)) : 0;
+      return { x: s.x + t * dx, y: s.y + t * dy };
+    };
+    const cands = [a, c, on3(e0, a, c), on3(e1, a, c)];
+    const dist2 = (p) => {
+      const q = on3(p, e0, e1);
+      return Math.hypot(p.x - q.x, p.y - q.y);
+    };
+    return cands.reduce((m, p) => dist2(p) < dist2(m) ? p : m);
+  }
   function fabLimits(b) {
     var _a;
     const out = [];
@@ -4463,9 +4476,15 @@
     if (edges.length) {
       const close = [];
       for (const t of b.tracks) {
-        let d = Infinity;
-        for (const [a, c] of edges) d = Math.min(d, segDist2(t.a, t.b, a, c) - t.w / 2);
-        if (d < JLC.edge - 1e-4) close.push({ d, net: t.net, at: t.a });
+        let d = Infinity, near2;
+        for (const [a, c] of edges) {
+          const e = segDist2(t.a, t.b, a, c) - t.w / 2;
+          if (e < d) {
+            d = e;
+            near2 = [a, c];
+          }
+        }
+        if (d < JLC.edge - 1e-4) close.push({ d, net: t.net, at: closestOn(t.a, t.b, near2) });
       }
       if (close.length) {
         const c = close.reduce((m, x) => x.d < m.d ? x : m);
@@ -5894,13 +5913,47 @@
     }
     return out;
   }
+  function segPtDist(p, a, c) {
+    const dx = c.x - a.x, dy = c.y - a.y, l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l)) : 0;
+    return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+  }
+  function padTouches(poly, bx) {
+    let grid;
+    const C = 2;
+    const key = (x, y) => `${Math.floor(x / C)},${Math.floor(y / C)}`;
+    return (q) => {
+      var _a, _b;
+      const r = Math.hypot(q.w, q.h) / 2;
+      if (q.at.x < bx.x0 - r || q.at.x > bx.x1 + r || q.at.y < bx.y0 - r || q.at.y > bx.y1 + r) return false;
+      if (inPolyFast(q.at, poly)) return true;
+      if (!grid) {
+        grid = /* @__PURE__ */ new Map();
+        for (const p of poly) {
+          const k = key(p.x, p.y);
+          const g = grid.get(k);
+          if (g) g.push(p);
+          else grid.set(k, [p]);
+        }
+      }
+      const a = -(((_a = q.rot) != null ? _a : 0) * Math.PI) / 180, cs = Math.cos(a), sn = Math.sin(a);
+      for (let i = Math.floor((q.at.x - r) / C); i <= Math.floor((q.at.x + r) / C); i++) for (let j = Math.floor((q.at.y - r) / C); j <= Math.floor((q.at.y + r) / C); j++) {
+        for (const p of (_b = grid.get(`${i},${j}`)) != null ? _b : []) {
+          const dx = p.x - q.at.x, dy = p.y - q.at.y, u = dx * cs - dy * sn, v = dx * sn + dy * cs;
+          if (Math.abs(u) < q.w / 2 && Math.abs(v) < q.h / 2) return true;
+        }
+      }
+      return false;
+    };
+  }
   function pourStitching(b) {
     var _a, _b, _c, _d;
     const out = [];
     const { planeNet } = boardLayers(b);
     const fc = facesOf(b);
-    const holes = b.parts.flatMap((p) => p.pads.filter((q) => q.layers.includes("*.Cu")).map((q) => ({ at: q.at, net: q.net })));
+    const holes = b.parts.flatMap((p) => p.pads.filter((q) => q.layers.includes("*.Cu")));
     const smd = b.parts.flatMap((p) => p.pads.filter((q) => !q.layers.includes("*.Cu")));
+    const viaReaches = (v, layer) => b.copper.some((l) => l !== layer && viaSpans(b, v, l) && (b.tracks.some((t) => t.net === v.net && t.layer === l && segPtDist(v.at, t.a, t.b) <= (v.size + t.w) / 2 + 1e-3) || b.zones.some((z) => z.net === v.net && z.layer === l && z.polys.some((p) => inPolyFast(v.at, p))) || b.parts.some((p) => p.pads.some((q) => q.net === v.net && (q.layers.includes("*.Cu") || q.layers.includes(l)) && Math.hypot(q.at.x - v.at.x, q.at.y - v.at.y) <= (v.size + Math.min(q.w, q.h)) / 2))));
     const groundOn = (net, layer) => b.zones.some((z) => z.layer !== layer && GND.test(base(z.net)) && z.polys.some((p) => Math.abs(polyArea(p)) > 100)) || b.copper.length > 2 && Object.keys(planeNet).some((l) => l !== layer);
     const lambda20 = (l) => {
       const d = b.stackup.filter((x) => x.kind === "dielectric");
@@ -5909,7 +5962,7 @@
       return 299.8 / Math.sqrt(outer ? (er + 1) / 2 : er) / 20;
     };
     const tied = /* @__PURE__ */ new Map();
-    let floating = 0, floatArea = 0, floatAt, floatLayer = "";
+    let floating = 0, floatArea = 0, floatAt, floatLayer = "", floatDead = 0, floatElsewhere = true;
     let single2 = 0, singleAt, singleLayer = "", singleExt = 0;
     for (const z of b.zones) {
       if (!GND.test(base(z.net))) continue;
@@ -5918,8 +5971,11 @@
       for (const poly of z.polys) {
         const bx = polyBox(poly), ext = Math.hypot(bx.x1 - bx.x0, bx.y1 - bx.y0), area = Math.abs(polyArea(poly));
         if (area < 4) continue;
-        const ties = [...b.vias.filter((v) => v.net === z.net && viaSpans(b, v, z.layer) && inPolyFast(v.at, poly)).map((v) => v.at), ...holes.filter((h) => h.net === z.net && inPolyFast(h.at, poly)).map((h) => h.at)];
-        const pins = smd.filter((q) => q.net === z.net && q.layers.includes(z.layer) && inPolyFast(q.at, poly));
+        const touches = padTouches(poly, bx);
+        const inside = b.vias.filter((v) => v.net === z.net && viaSpans(b, v, z.layer) && inPolyFast(v.at, poly));
+        const live8 = inside.filter((v) => viaReaches(v, z.layer));
+        const ties = [...live8.map((v) => v.at), ...holes.filter((h) => h.net === z.net && touches(h)).map((h) => h.at)];
+        const pins = smd.filter((q) => q.net === z.net && q.layers.includes(z.layer) && touches(q));
         const tracked = !pins.length && b.tracks.some((t) => t.net === z.net && t.layer === z.layer && (inPolyFast(t.a, poly) || inPolyFast(t.b, poly)));
         if (!ties.length && !pins.length && !tracked) {
           if (area >= 25) {
@@ -5928,6 +5984,8 @@
               floatArea = area;
               floatAt = { x: (bx.x0 + bx.x1) / 2, y: (bx.y0 + bx.y1) / 2 };
               floatLayer = z.layer;
+              floatDead = inside.length;
+              floatElsewhere = groundOn(z.net, z.layer);
             }
           }
           continue;
@@ -5969,7 +6027,11 @@
       }
     }
     const ghzNote = "a twentieth of a wavelength at 1 GHz, the top of CISPR 32's radiated-emission range for most boards";
-    if (floating) out.push({ rule: "emc", severity: "warn", title: `${floating} ground pour ${floating === 1 ? "island has" : "islands have"} no via or pin`, detail: `The largest, ${floatArea.toFixed(0)} mm\xB2 on ${floatLayer}, is copper on a ground net with no via, pin or pad tying it to anything: floating copper picks up and re-radiates noise. Stitch it to the ground plane with vias, or let KiCad remove islands (zone properties).`, nets: [], layer: floatLayer, at: floatAt });
+    if (floating) {
+      const dead = floatDead ? ` ${floatDead} ${floatDead === 1 ? "via in it reaches" : "vias in it reach"} no ground on another layer, so ${floatDead === 1 ? "it ties" : "they tie"} nothing down (KiCad's DRC reports such a via as unconnected).` : "";
+      const fix = floatElsewhere ? "Stitch it to the ground plane with vias, or let KiCad remove islands (zone properties)." : "There is no ground on another layer for a via to reach: join it to a ground pin or to the rest of the pour on this layer, or let KiCad remove islands (zone properties).";
+      out.push({ rule: "emc", severity: "warn", title: `${floating} ground pour ${floating === 1 ? "island has" : "islands have"} no via or pin`, detail: `The largest, ${floatArea.toFixed(0)} mm\xB2 on ${floatLayer}, is copper on a ground net with no via, pin or pad tying it to anything: floating copper picks up and re-radiates noise.${dead} ${fix}`, nets: [], layer: floatLayer, at: floatAt });
+    }
     if (single2) out.push({ rule: "emc", severity: "warn", title: `${single2} ground pour ${single2 === 1 ? "piece is" : "pieces are"} tied at one point only`, detail: `The longest, ${singleExt.toFixed(0)} mm across on ${singleLayer}, has at most one via or through-hole pin to the ground on the other layers. Copper held at one point is a stub antenna once it is longer than ${ghzNote} (about ${lambda20(singleLayer).toFixed(0)} mm here). Add stitching vias along it.`, nets: [], layer: singleLayer, at: singleAt });
     for (const e of tied.values()) out.push({ rule: "emc", severity: "info", title: `Ground pour on ${e.layer}: a point ${e.worst.toFixed(0)} mm from the nearest stitching via`, detail: `${e.n === 1 ? "One piece of the pour" : `${e.n} pieces of the pour`} on ${e.layer} ${e.n === 1 ? "has" : "have"} copper farther from a via to ground than ${ghzNote} (about ${lambda20(e.layer).toFixed(0)} mm here). Between vias the pour can resonate; stitch it on a grid that spacing or finer, and along the board edge.`, nets: [], layer: e.layer, at: e.at });
     return out;
@@ -6204,7 +6266,7 @@
       const x0 = Math.min(...ep.map((q) => q.at.x - q.w / 2)), x1 = Math.max(...ep.map((q) => q.at.x + q.w / 2));
       const y0 = Math.min(...ep.map((q) => q.at.y - q.h / 2)), y1 = Math.max(...ep.map((q) => q.at.y + q.h / 2));
       if ((x1 - x0) * (y1 - y0) > 2.5 * epArea) continue;
-      const under = b.vias.filter((v) => v.at.x > x0 && v.at.x < x1 && v.at.y > y0 && v.at.y < y1 && (v.net === net || !v.net)).length + p.pads.filter((q) => q.layers.includes("*.Cu") && q.num === ep[0].num && q.w * q.h < 1).length;
+      const under = b.vias.filter((v) => v.at.x > x0 && v.at.x < x1 && v.at.y > y0 && v.at.y < y1 && (v.net === net || !v.net)).length + p.pads.filter((q) => (q.layers.includes("*.Cu") || q.drill !== void 0) && q.w * q.h < 1 && (q.num === ep[0].num || q.net === net && q.at.x > x0 && q.at.x < x1 && q.at.y > y0 && q.at.y < y1)).length;
       const layer = p.side === "B" ? b.copper[b.copper.length - 1] : b.copper[0];
       const inPour = b.zones.some((z) => z.net === net && z.layer === layer && z.polys.some((poly) => inPolyFast({ x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, poly)));
       const around = inPour ? b.vias.filter((v) => v.net === net && v.at.x > x0 - 2 && v.at.x < x1 + 2 && v.at.y > y0 - 2 && v.at.y < y1 + 2 && !(v.at.x > x0 && v.at.x < x1 && v.at.y > y0 && v.at.y < y1)).length : 0;
@@ -8262,7 +8324,7 @@
     </header>
     ${head3()}
     <main class="list">${warn}${hint}${groups}${ignoredList}${passed()}
-      <p class="foot">Estimates from the board file and Impedora's models, not a sign-off. Refill zones (B) before checking, so the planes are in the board. <a href="https://impedora.com/board-check/" data-link>impedora.com</a> \xB7 plugin ${"1.4.0"}</p>
+      <p class="foot">Estimates from the board file and Impedora's models, not a sign-off. Refill zones (B) before checking, so the planes are in the board. <a href="https://impedora.com/board-check/" data-link>impedora.com</a> \xB7 plugin ${"1.4.1"}</p>
     </main>`;
   }
   function stackSelect() {
@@ -8345,7 +8407,7 @@
       return render();
     }
     const wr = t.closest("[data-wrong]");
-    if (wr) return post({ do: "link", url: wrongUrl(findings[Number(wr.dataset.wrong)], `the KiCad plugin ${"1.4.0"}`) });
+    if (wr) return post({ do: "link", url: wrongUrl(findings[Number(wr.dataset.wrong)], `the KiCad plugin ${"1.4.1"}`) });
     const a = t.closest("a[data-link]");
     if (a) {
       e.preventDefault();

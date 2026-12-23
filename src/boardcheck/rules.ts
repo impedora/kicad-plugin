@@ -1290,6 +1290,40 @@ export function planeEdge(b: Board, intent: Intent): Finding[] {
   return out;
 }
 
+function segPtDist(p: Pt, a: Pt, c: Pt): number {
+  const dx = c.x - a.x, dy = c.y - a.y, l = dx * dx + dy * dy;
+  const t = l ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l)) : 0;
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+
+/**
+ * Whether a pour polygon reaches a pin. A pin joined by a thermal relief has its centre in the clearance
+ * round it, outside the fill: only the spokes reach into the pad. So a pin touches the pour if its centre is
+ * in it, or a corner of the fill (a spoke's end) lies on the pad.
+ */
+function padTouches(poly: Pt[], bx: { x0: number; x1: number; y0: number; y1: number }): (q: Pad) => boolean {
+  let grid: Map<string, Pt[]> | undefined;
+  const C = 2;
+  const key = (x: number, y: number) => `${Math.floor(x / C)},${Math.floor(y / C)}`;
+  return (q) => {
+    const r = Math.hypot(q.w, q.h) / 2;
+    if (q.at.x < bx.x0 - r || q.at.x > bx.x1 + r || q.at.y < bx.y0 - r || q.at.y > bx.y1 + r) return false;
+    if (inPolyFast(q.at, poly)) return true;
+    if (!grid) {
+      grid = new Map();
+      for (const p of poly) { const k = key(p.x, p.y); const g = grid.get(k); if (g) g.push(p); else grid.set(k, [p]); }
+    }
+    const a = -((q.rot ?? 0) * Math.PI) / 180, cs = Math.cos(a), sn = Math.sin(a);
+    for (let i = Math.floor((q.at.x - r) / C); i <= Math.floor((q.at.x + r) / C); i++) for (let j = Math.floor((q.at.y - r) / C); j <= Math.floor((q.at.y + r) / C); j++) {
+      for (const p of grid.get(`${i},${j}`) ?? []) {
+        const dx = p.x - q.at.x, dy = p.y - q.at.y, u = dx * cs - dy * sn, v = dx * sn + dy * cs;
+        if (Math.abs(u) < q.w / 2 && Math.abs(v) < q.h / 2) return true;
+      }
+    }
+    return false;
+  };
+}
+
 /**
  * Ground copper that is not tied down: a pour island with no via or through-hole pin of its net is
  * floating copper, and one held at a single point is a stub antenna (Howard Johnson; HyperLynx DRC's
@@ -1300,8 +1334,14 @@ export function pourStitching(b: Board): Finding[] {
   const out: Finding[] = [];
   const { planeNet } = boardLayers(b);
   const fc = facesOf(b);
-  const holes = b.parts.flatMap((p) => p.pads.filter((q) => q.layers.includes('*.Cu')).map((q) => ({ at: q.at, net: q.net })));
+  const holes = b.parts.flatMap((p) => p.pads.filter((q) => q.layers.includes('*.Cu')));
   const smd = b.parts.flatMap((p) => p.pads.filter((q) => !q.layers.includes('*.Cu')));
+  // A via ties a pour down only if, on another layer it spans, it lands on copper of its net: a track, a
+  // pour or a pin. One that reaches nothing there is the via KiCad's DRC calls unconnected.
+  const viaReaches = (v: Via, layer: string) => b.copper.some((l) => l !== layer && viaSpans(b, v, l) && (
+    b.tracks.some((t) => t.net === v.net && t.layer === l && segPtDist(v.at, t.a, t.b) <= (v.size + t.w) / 2 + 1e-3)
+    || b.zones.some((z) => z.net === v.net && z.layer === l && z.polys.some((p) => inPolyFast(v.at, p)))
+    || b.parts.some((p) => p.pads.some((q) => q.net === v.net && (q.layers.includes('*.Cu') || q.layers.includes(l)) && Math.hypot(q.at.x - v.at.x, q.at.y - v.at.y) <= (v.size + Math.min(q.w, q.h)) / 2))));
   const groundOn = (net: string, layer: string) => b.zones.some((z) => z.layer !== layer && GND.test(base(z.net)) && z.polys.some((p) => Math.abs(polyArea(p)) > 100)) || b.copper.length > 2 && Object.keys(planeNet).some((l) => l !== layer);
   const lambda20 = (l: string) => {
     // An outer pour radiates with the effective εr of a microstrip, about (εr + 1) / 2; an inner one with εr.
@@ -1311,7 +1351,7 @@ export function pourStitching(b: Board): Finding[] {
     return 299.8 / Math.sqrt(outer ? (er + 1) / 2 : er) / 20;
   };
   const tied = new Map<string, { n: number; worst: number; at: Pt; layer: string; area: number }>();
-  let floating = 0, floatArea = 0, floatAt: Pt | undefined, floatLayer = '';
+  let floating = 0, floatArea = 0, floatAt: Pt | undefined, floatLayer = '', floatDead = 0, floatElsewhere = true;
   let single = 0, singleAt: Pt | undefined, singleLayer = '', singleExt = 0;
   for (const z of b.zones) {
     if (!GND.test(base(z.net))) continue;
@@ -1320,13 +1360,16 @@ export function pourStitching(b: Board): Finding[] {
     for (const poly of z.polys) {
       const bx = polyBox(poly), ext = Math.hypot(bx.x1 - bx.x0, bx.y1 - bx.y0), area = Math.abs(polyArea(poly));
       if (area < 4) continue;
-      const ties = [...b.vias.filter((v) => v.net === z.net && viaSpans(b, v, z.layer) && inPolyFast(v.at, poly)).map((v) => v.at), ...holes.filter((h) => h.net === z.net && inPolyFast(h.at, poly)).map((h) => h.at)];
+      const touches = padTouches(poly, bx);
+      const inside = b.vias.filter((v) => v.net === z.net && viaSpans(b, v, z.layer) && inPolyFast(v.at, poly));
+      const live = inside.filter((v) => viaReaches(v, z.layer));
+      const ties = [...live.map((v) => v.at), ...holes.filter((h) => h.net === z.net && touches(h)).map((h) => h.at)];
       // Surface-mount pins on it tie it to its parts, though not to the ground on other layers.
-      const pins = smd.filter((q) => q.net === z.net && q.layers.includes(z.layer) && inPolyFast(q.at, poly));
+      const pins = smd.filter((q) => q.net === z.net && q.layers.includes(z.layer) && touches(q));
       // So do tracks of its net that reach into it.
       const tracked = !pins.length && b.tracks.some((t) => t.net === z.net && t.layer === z.layer && (inPolyFast(t.a, poly) || inPolyFast(t.b, poly)));
       if (!ties.length && !pins.length && !tracked) {
-        if (area >= 25) { floating++; if (area > floatArea) { floatArea = area; floatAt = { x: (bx.x0 + bx.x1) / 2, y: (bx.y0 + bx.y1) / 2 }; floatLayer = z.layer; } }
+        if (area >= 25) { floating++; if (area > floatArea) { floatArea = area; floatAt = { x: (bx.x0 + bx.x1) / 2, y: (bx.y0 + bx.y1) / 2 }; floatLayer = z.layer; floatDead = inside.length; floatElsewhere = groundOn(z.net, z.layer); } }
         continue;
       }
       // Stitching only matters when there is ground on another layer to stitch it to.
@@ -1355,7 +1398,11 @@ export function pourStitching(b: Board): Finding[] {
     }
   }
   const ghzNote = 'a twentieth of a wavelength at 1 GHz, the top of CISPR 32\'s radiated-emission range for most boards';
-  if (floating) out.push({ rule: 'emc', severity: 'warn', title: `${floating} ground pour ${floating === 1 ? 'island has' : 'islands have'} no via or pin`, detail: `The largest, ${floatArea.toFixed(0)} mm² on ${floatLayer}, is copper on a ground net with no via, pin or pad tying it to anything: floating copper picks up and re-radiates noise. Stitch it to the ground plane with vias, or let KiCad remove islands (zone properties).`, nets: [], layer: floatLayer, at: floatAt });
+  if (floating) {
+    const dead = floatDead ? ` ${floatDead} ${floatDead === 1 ? 'via in it reaches' : 'vias in it reach'} no ground on another layer, so ${floatDead === 1 ? 'it ties' : 'they tie'} nothing down (KiCad's DRC reports such a via as unconnected).` : '';
+    const fix = floatElsewhere ? 'Stitch it to the ground plane with vias, or let KiCad remove islands (zone properties).' : 'There is no ground on another layer for a via to reach: join it to a ground pin or to the rest of the pour on this layer, or let KiCad remove islands (zone properties).';
+    out.push({ rule: 'emc', severity: 'warn', title: `${floating} ground pour ${floating === 1 ? 'island has' : 'islands have'} no via or pin`, detail: `The largest, ${floatArea.toFixed(0)} mm² on ${floatLayer}, is copper on a ground net with no via, pin or pad tying it to anything: floating copper picks up and re-radiates noise.${dead} ${fix}`, nets: [], layer: floatLayer, at: floatAt });
+  }
   if (single) out.push({ rule: 'emc', severity: 'warn', title: `${single} ground pour ${single === 1 ? 'piece is' : 'pieces are'} tied at one point only`, detail: `The longest, ${singleExt.toFixed(0)} mm across on ${singleLayer}, has at most one via or through-hole pin to the ground on the other layers. Copper held at one point is a stub antenna once it is longer than ${ghzNote} (about ${lambda20(singleLayer).toFixed(0)} mm here). Add stitching vias along it.`, nets: [], layer: singleLayer, at: singleAt });
   for (const e of tied.values()) out.push({ rule: 'emc', severity: 'info', title: `Ground pour on ${e.layer}: a point ${e.worst.toFixed(0)} mm from the nearest stitching via`, detail: `${e.n === 1 ? 'One piece of the pour' : `${e.n} pieces of the pour`} on ${e.layer} ${e.n === 1 ? 'has' : 'have'} copper farther from a via to ground than ${ghzNote} (about ${lambda20(e.layer).toFixed(0)} mm here). Between vias the pour can resonate; stitch it on a grid that spacing or finer, and along the board edge.`, nets: [], layer: e.layer, at: e.at });
   return out;
@@ -1617,8 +1664,11 @@ export function thermalVias(b: Board): Finding[] {
     // ground pins) do not, and are not an exposed pad.
     if ((x1 - x0) * (y1 - y0) > 2.5 * epArea) continue;
     const under = b.vias.filter((v) => v.at.x > x0 && v.at.x < x1 && v.at.y > y0 && v.at.y < y1 && (v.net === net || !v.net)).length
-      // Through-hole pads of the footprint inside the exposed pad are thermal vias too.
-      + p.pads.filter((q) => q.layers.includes('*.Cu') && q.num === ep![0].num && q.w * q.h < 1).length;
+      // Through-hole pads of the footprint inside the exposed pad are thermal vias too: those of the pad's own
+      // number (KiCad's ThermalVias footprints), and those numbered apart on the pad's net (vendor footprints
+      // number them 22, 23 ... after the exposed pad's 21).
+      + p.pads.filter((q) => (q.layers.includes('*.Cu') || q.drill !== undefined) && q.w * q.h < 1
+        && (q.num === ep![0].num || (q.net === net && q.at.x > x0 && q.at.x < x1 && q.at.y > y0 && q.at.y < y1))).length;
     // A pad in a pour of its net on its layer also sheds heat through the pour to the vias around it,
     // within 2 mm of the pad: they count at half weight (TI: vias under the pad do most of the work).
     const layer = p.side === 'B' ? b.copper[b.copper.length - 1] : b.copper[0];
