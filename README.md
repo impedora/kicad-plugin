@@ -41,13 +41,13 @@ The results open in a window beside the editor. Unsaved edits are included.
 
 **First-board mistakes**
 
-- **Power:** mains spacing, capacitor voltage ratings, regulator feedback dividers against the rail they feed, LDO capacitors and heat, power traces too thin for their fuse or thinner than their netclass, power pins fed by nothing, unjoined grounds, 5 V on 3.3 V pins, USB VBUS back-feed.
-- **Wiring and pinouts:** crossed wiring (USB D+/D−, I2C, SPI, UART, CAN, Ethernet), footprints numbered against the datasheet (regulators, LED drivers, USB chips, EEPROMs, op-amps), standard headers in the wrong order (Qwiic, Raspberry Pi, SWD/JTAG), parts with both ends on one net.
-- **Parts:** parts in backwards (LEDs, diodes, electrolytics, MOSFETs, batteries), missing flyback diodes and bootstrap capacitors, LED resistors and LED currents, I2C pull-ups, USB-C CC resistors, ADC dividers, crystal load capacitance.
+- **Power:** mains spacing, capacitor voltage ratings, regulator feedback dividers against the rail they feed, LDO capacitors and heat, power traces too thin for their fuse or thinner than their netclass, power pins fed by nothing, chips and MOSFET gates given more voltage than they take, unjoined grounds, 5 V on 3.3 V pins, USB VBUS back-feed.
+- **Wiring and pinouts:** crossed wiring (USB D+/D−, I2C, SPI, UART, CAN, Ethernet, SD cards), footprints numbered against the datasheet (regulators, transistors, optocouplers, LED drivers, USB chips, EEPROMs, op-amps), standard headers in the wrong order (Qwiic, Raspberry Pi, SWD/JTAG), parts with both ends on one net, port pins joined together, two converters sharing a switch pin, antenna sockets wired backwards, gaps in a chain of addressable LEDs.
+- **Parts:** parts in backwards (LEDs, diodes, electrolytics, MOSFETs, batteries), part numbers of another value or package than the board has, missing flyback diodes and bootstrap capacitors, LED resistors and LED currents, I2C pull-ups, USB-C CC resistors, ADC dividers, missing crystals, crystal load capacitance.
 - **Microcontrollers:** STM32 BOOT0, ESP32 strapping pins, ESP32 flash and PSRAM pins, resets and enables held off, programming access.
-- **Layout and fab:** decoupling, crystal placement, buck converter layout, fab limits.
+- **Layout and fab:** decoupling, crystal placement, buck converter layout, USB sockets that open into the board, fab limits.
 
-A KiCad 5 board carries no pin names, so they are read from the schematic in the board's folder (the `.sch` files and `-cache.lib`, or the exported `.net`).
+A KiCad 5 board carries no pin names, so they are read from the schematic in the board's folder (the `.sch` files and `-cache.lib`, or the exported `.net`). Without one, KiCad's symbol library and the net names still give many of them.
 
 ## Working with the results
 
@@ -59,6 +59,7 @@ A KiCad 5 board carries no pin names, so they are read from the schematic in the
 - **Wrong?** opens a GitHub issue with the rule name, severity and plugin version only. No net or part names from your board go in the link; you paste what you choose to share.
 - **Copy** puts the results on the clipboard as text, for a forum post, an issue or a design review.
 - **Before placement** (no tracks, and no outline or the parts beside it), distance checks such as decoupling and crystal placement wait as notes, so a fresh board is not a list of false alarms.
+- **Panels:** when the file holds several copies of one board, each copy is checked on its own and a shared mistake is listed once, with the number of copies it is on.
 - The window opens where you left it.
 
 ## Your board is not uploaded
@@ -74,7 +75,7 @@ Where KiCad has no web view (some Linux packages, and KiCad 7 on Windows without
 - Findings are estimates from the board file, not a sign-off.
 - The impedance, loss and via numbers come from published closed-form models in `src/kicad/openPhysics.ts`, checked against Impedora's field solver: impedance within about 1.5% for one trace and 3% for a pair on ordinary FR-4 boards, via loss within a few tenths of a dB at 5 GHz. **Full report** runs the field solver.
 - KiCad records an undo step whenever an action plugin runs, so after the toolbar button the title shows the board as changed. Board check changes nothing on the board; saving is harmless, and **Check again** adds no further step.
-- A version for KiCad 11's new plugin system will follow before KiCad 11 is released.
+- KiCad 11 drops the Python plugin system this version runs on, so it is listed for KiCad 7 to 10.
 
 ## Other ways to run Board check
 
@@ -99,6 +100,6 @@ npm run build
 
 ## License
 
-GPL-3.0 (see `LICENSE`). `src/boardcheck/kicadpins.json` is derived from KiCad's symbol libraries and is CC-BY-SA 4.0, see `src/boardcheck/kicadpins.LICENSE.md`.
+GPL-3.0 (see `LICENSE`). `src/boardcheck/kicadpins.json`, `src/boardcheck/mcupins.json` and `src/boardcheck/stm32buses.json` are derived from KiCad's symbol libraries and are CC-BY-SA 4.0, see `src/boardcheck/kicadpins.LICENSE.md`.
 
 Issues and fixes are welcome at [github.com/impedora/kicad-plugin/issues](https://github.com/impedora/kicad-plugin/issues).

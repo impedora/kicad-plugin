@@ -19,6 +19,8 @@ export function parseSExp(text: string): SExp {
   while (i < n) {
     const c = text.charCodeAt(i);
     if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11 || c === 0xfeff || c === 0xa0) { i++; continue; }
+    // KiCad reads a line that starts with # as a comment: a licence header above the board, say.
+    if (c === 35 && !stack.length) { while (i < n && text.charCodeAt(i) !== 10) i++; continue; }
     if (c === 40) { // (
       const list: SExp[] = [];
       push(list); stack.push(list); i++;

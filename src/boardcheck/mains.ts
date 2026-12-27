@@ -43,8 +43,10 @@ const crosses = (p: Pt, q: Pt, a: Pt, b: Pt) => {
 function shapes(b: Board, keep: (net: string) => boolean): Shape[] {
   const out: Shape[] = [];
   const add = (net: string, layers: string[] | '*', segs: Seg[], ref?: string) => {
-    const xs = segs.flatMap((s) => [s.a.x - s.r, s.b.x - s.r, s.a.x + s.r, s.b.x + s.r]), ys = segs.flatMap((s) => [s.a.y - s.r, s.b.y - s.r, s.a.y + s.r, s.b.y + s.r]);
-    out.push({ net, ref, layers, segs, box: { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) } });
+    // A loop, not Math.min(...xs): a zone outline with 100 000 points overflows the call stack as arguments.
+    const box = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    for (const s of segs) for (const p of [s.a, s.b]) { box.x0 = Math.min(box.x0, p.x - s.r); box.y0 = Math.min(box.y0, p.y - s.r); box.x1 = Math.max(box.x1, p.x + s.r); box.y1 = Math.max(box.y1, p.y + s.r); }
+    out.push({ net, ref, layers, segs, box });
   };
   for (const t of b.tracks) if (keep(t.net)) add(t.net, [t.layer], t.mid ? [{ a: t.a, b: t.mid, r: t.w / 2 }, { a: t.mid, b: t.b, r: t.w / 2 }] : [{ a: t.a, b: t.b, r: t.w / 2 }]);
   for (const v of b.vias) if (keep(v.net)) add(v.net, '*', [{ a: v.at, b: v.at, r: v.size / 2 }]);

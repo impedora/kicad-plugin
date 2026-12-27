@@ -2,15 +2,24 @@
 // crossed. USB D+ landing on a chip's D−, a microcontroller's TX wired to a USB-UART bridge's TX, an
 // electrolytic capacitor with its + on ground. Read from the pin names KiCad 6 and later write on each pad,
 // so a KiCad 5 board without them is left alone.
+import { copies } from './copies';
 import type { Board, Part, Pad } from './board';
 import { base } from './intent';
 import { GND, isPower, type Finding } from './rules';
-import { pinNames, viaSeries, CONNECTOR, ESD, ident, ohms, farads, rail } from './design';
+import { pinNames, displaySpi, viaSeries, CONNECTOR, ESD, ident, ohms, farads, rail, logicPin as logicPinOn, DEVBOARD } from './design';
 import { railVolts } from './ratings';
 import { pinouts, sot23Fet } from './pinouts';
+import { DUAL, QUAD, SINGLE } from './opamps';
 import { libPinouts } from './libpins';
+import { OPEN_RUNS } from './values';
 import { headers } from './headers';
 import { mirrored } from './mirrored';
+import { stuck } from './stuck';
+import { PMOS, switches } from './switches';
+import { ledChain } from './ledchain';
+import { twins } from './twins';
+import { headroom } from './headroom';
+import { each } from './guard';
 
 const live = (n: string) => !!n && !/^unconnected-/i.test(n);
 const chipLike = (p: Part) => /^(U|IC|M|MOD)\d/i.test(p.ref) && !CONNECTOR(p) && !ESD.test(ident(p));
@@ -24,7 +33,9 @@ const SWAPPABLE = /HUB|USB25\d\d|USB33\d\d|USB49\d\d|USB57\d\d|USB7\d{3}|TUSB\d|
 function usbData(b: Board): Finding[] {
   const out: Finding[] = [];
   const seen = new Set<string>();
-  for (const j of b.parts.filter((p) => CONNECTOR(p) && /USB/i.test(`${p.value} ${p.lib}`))) {
+  // By its name, or by its pins (a Hirose ZX62 is a micro-B socket that never says USB).
+  const usbPins = (p: Part) => [/^VBUS$/, /^(D\+|DP)$/, /^(D-|DM|DN)$/].every((re) => p.pads.some((q) => re.test(pinNames(q)[0] ?? '')));
+  for (const j of b.parts.filter((p) => CONNECTOR(p) && (/USB/i.test(`${p.value} ${p.lib}`) || usbPins(p)))) {
     const side = (re: RegExp, nums: string[]) => [...new Set(j.pads.filter((q) => live(q.net) && (pinNames(q).some((t) => re.test(t)) || (!q.fn && nums.includes(q.num)))).map((q) => q.net))];
     const usbc = j.pads.some((q) => q.num === 'A6');
     const dp = side(PLUS, usbc ? ['A6', 'B6'] : []), dm = side(MINUS, usbc ? ['A7', 'B7'] : []);
@@ -54,7 +65,7 @@ function usbData(b: Board): Finding[] {
 const TX = /^(U?S?ART\d*_?|U\d_?|SCI\d*_?|LP?UART\d*_?)?TXD?\d*$/;
 const RX = /^(U?S?ART\d*_?|U\d_?|SCI\d*_?|LP?UART\d*_?)?RXD?\d*$/;
 /** Parts that pass a line through without a direction of their own: buffers, shifters, isolators, muxes, transceivers. */
-const PASS = /TXS0|TXB0|TXU0|NTS0|NTB0|LSF0|SN74|74[A-Z]*\d|ISO\d|ADUM|SI86|PCA954\d|PCA9306|PCA951\d|TS3|TS5|MAX3\d{3}|SP3\d{3}|ADM3|THVD|SN65|LTC28|MAX48|MAX13|TCAN|MCP25[5-6]\d|MCP2542|TJA\d|CA-IS30|ESD|USBLC/i;
+const PASS = /TXS0|TXB0|TXU0|NTS0|NTB0|NLV?SX4[35]7\d|LSF0|SN74|74[A-Z]*\d|ISO\d|ADUM|SI86|PCA954\d|PCA9306|PCA951\d|TS3|TS5|MAX3\d{3}|SP3\d{3}|ADM3|THVD|SN65|LTC28|MAX48|MAX13|TCAN|MCP25[5-6]\d|MCP2542|TJA\d|CA-IS30|ESD|USBLC/i;
 
 /**
  * A module's socket (a Jetson or Compute Module SODIMM, an M.2 slot, a SOM's board-to-board connector): its
@@ -80,6 +91,7 @@ function uartCrossings(b: Board): Finding[] {
     if (chips.size < 2) continue;
     for (const r of ['tx', 'rx'] as const) {
       const same = pins.filter((x) => x.r === r);
+      if (copies(b)) continue;
       if (new Set(same.map((x) => x.p)).size < 2 || pins.some((x) => x.r !== r)) continue;
       const [a, c] = [same[0], same.find((x) => x.p !== same[0].p)!];
       const nameOf = (x: typeof a) => pinNames(x.q).find((t) => (r === 'tx' ? TX : RX).test(t));
@@ -97,21 +109,27 @@ function uartCrossings(b: Board): Finding[] {
 function polarity(b: Board): Finding[] {
   const out: Finding[] = [];
   let negative: boolean | undefined;
-  const polar = (p: Part) => /^C\d/.test(p.ref) && /CP_|C_Pol|CPol|CP_Elec|Elec|Tantal|Polari[sz]ed|CAE|Electrolytic|\bTAJ|\bTPS[A-E]\b|Radial_D|PANASONIC_[A-Z]\d|SMD_Aluminum/i.test(`${p.lib} ${p.value}`);
+  const polar = (p: Part) => /^C\d/.test(p.ref) && /CP_|C_Pol|CPol|CP_Elec|Elec|Tantal|Polari[sz]ed|CAE|Electrolytic|\bTAJ|\bTPS[A-E]\b|Radial_D|PANASONIC_[A-Z]\d|SMD_Aluminum/i.test(`${p.lib} ${p.value}`)
+    // KiCad's C_Radial (a CP_Radial is the electrolytic) is a film or ceramic capacitor, unless it is too large for one.
+    && !(/(^|:)C_Radial_D/i.test(p.lib) && (farads(p.value) ?? 1) < 4.7e-6)
+    // A ceramic by its dielectric has no polarity, whatever symbol or footprint it was drawn with.
+    && !/\bX[5-8][RSTU]\b|\bC0G\b|\bNP0\b|\bY5V\b|MLCC|CERAMIC/i.test(`${p.value} ${Object.values(p.props ?? {}).join(' ')}`);
   for (const c of b.parts.filter(polar)) {
     const pads = c.pads.filter((q) => live(q.net));
     if (new Set(pads.map((q) => q.net)).size !== 2) continue;
     const plus = pads.find((q) => q.fn === '+') ?? pads.find((q) => q.num === '1'), minus = pads.find((q) => q.net !== plus?.net);
     if (!plus || !minus) continue;
-    if (!GND.test(base(plus.net)) || /^-|VEE|NEG|VSS/i.test(base(minus.net))) continue;
+    if (!GND.test(base(plus.net)) || vssSupply(b, plus.net) || /^-|VEE|NEG|VSS|^N\d+V/i.test(base(minus.net))) continue;
     // − on a supply by its voltage or its name (+BATT, VDD_MOD); or, on a board with no negative rail, on any
     // node that is not a ground: nothing on such a board sits below ground for its − to go to.
     const v = railVolts(minus.net);
     const supply = (v !== null && v > 0) || isPower(base(minus.net)) || /(^|[_+])(VBATT?|BATT?|VBUS|VIN|VSYS|VMOT|VDD|VCC)([_+\d]|$)/i.test(base(minus.net));
-    if (!supply && (negative ??= b.nets.some((n) => /^-|^V?NEG|VEE|^-?\d+V\d*N$|_N\d+V|-\d+V/i.test(base(n)) || /^-/.test(base(n))))) continue;
+    if (!supply && (negative ??= b.nets.some((n) => /^-|^V?NEG|VEE|^-?\d+V\d*N$|_N\d+V|^N\d+V|-\d+V/i.test(base(n)) || /^-/.test(base(n))))) continue;
     if (!supply && GND.test(base(minus.net))) continue;
     // A charge pump's or inverter's output (VOUT, V−, CAP−) is a negative rail whatever the net is called.
-    if (!supply && b.parts.some((p) => p !== c && p.pads.some((q) => q.net === minus.net && /^(V?OUT|V-|VNEG|NEG|CAP-|C-|VEE|VSS|CP-|CN|FLY)/i.test(q.fn ?? '')))) continue;
+    // So is pin 6 of a MAX232 whose pins have no names, and a supply the board's op-amps have on their V− pins (a VDD below ground).
+    if (!supply && b.parts.some((p) => p !== c && p.pads.some((q) => q.net === minus.net && (/^(V?OUT|V-|VNEG|NEG|CAP-|C-|VEE|VSS|CP-|CN|FLY)/i.test(q.fn ?? '') || (!q.fn && q.num === '6' && /^[A-Z]{2,4}3?2[03]2/i.test(p.value)))))) continue;
+    if (v === null && b.parts.some((p) => p.pads.some((q) => q.net === minus.net && /^V-$/.test(pinNames(q)[0] ?? '')) && p.pads.some((q) => live(q.net) && q.net !== minus.net && !GND.test(base(q.net)) && /^V\+$/.test(pinNames(q)[0] ?? '')))) continue;
     out.push({
       rule: 'wiring', severity: supply ? 'fail' : 'warn', title: `${c.ref}: + on ${base(plus.net)}, − on ${base(minus.net)}`,
       detail: `${c.ref} (${c.value}) is polarised, and its + pad (pad ${plus.num}) sits on ${base(plus.net)} while its − pad sits on ${base(minus.net)}: reversed, an electrolytic leaks, heats and can vent, and a tantalum fails short and burns. Swap its pins in the schematic (or rotate the footprint, if the symbol is right and the footprint's pad 1 is not its +).`,
@@ -145,6 +163,11 @@ function busCrossings(b: Board): Finding[] {
     for (const [a, c, what] of clash) {
       const x = pins.find((y) => y.r === a), y = pins.find((z) => z.r === c && z.p !== x?.p);
       if (!x || !y) continue;
+      // A memory's MOSI is its input: a controller that calls its output SDO goes there.
+      if (/^SD[IO]$/.test(c) && /^(25(L|A|C|Q)|23(LC|K)|W25|MX25|GD25|AT(25|45)|IS25|SST2[56]|M95|FM25|CAT25|MB85RS|N25Q|S25)/i.test(x.p.value)) continue;
+      // Joined only through links (a header pin that 0 Ω options put on SDA or on SCL) while the two chips also
+      // meet the right way on their own nets: an assembly option, not a crossing.
+      if (x.q.net !== y.q.net && (y.p.pads.some((q) => q.net === x.q.net && roleOf(q) === a) || x.p.pads.some((q) => q.net === y.q.net && roleOf(q) === c))) continue;
       const key = [x.p.ref, y.p.ref].sort().join('|') + what;
       if (said.has(key)) break;
       said.add(key);
@@ -155,6 +178,9 @@ function busCrossings(b: Board): Finding[] {
   }
   return out;
 }
+
+/** Comparators whose output only pulls down: the LM393 and LM339 families. */
+const OPEN_COLLECTOR = /^[A-Z]{0,4}(139|239|339|193|293|393|2901|2903)(?!\d)/i;
 
 /**
  * A second ground (AGND, DGND, PGND, GNDA) that nothing joins to the main one: no net tie, 0 Ω link,
@@ -170,19 +196,58 @@ function splitGrounds(b: Board): Finding[] {
   const count = (n: string) => b.parts.filter((p) => p.pads.some((q) => q.net === n)).length;
   // The main ground: the one with the most parts, a plain GND winning a tie.
   const main = grounds.reduce((m, n) => (count(n) > count(m) || (count(n) === count(m) && base(n) === 'GND' && base(m) !== 'GND') ? n : m));
-  // Joined: a two-pad link (net tie, 0 Ω or ≤ 1 Ω resistor, ferrite, inductor, jumper) between the two.
-  const link = (p: Part) => { const ns = [...new Set(p.pads.map((q) => q.net).filter(live))]; return ns.length === 2 && ns.every(isGnd) && (/^(NT|JP|SB|FB|L|R|TP|J)\d/i.test(p.ref) || /NetTie|Net_Tie|Jumper|Bridge/i.test(p.lib)) && (!/^R\d/.test(p.ref) || (ohms(p.value) ?? 9) <= 1); };
-  const joined = new Set([main]);
+  // Joined: a two-pad link (net tie, 0 Ω or ≤ 1 Ω resistor, ferrite, inductor, fuse, jumper) between the two, or a net tie of three or four grounds.
+  const link = (p: Part) => { const ns = [...new Set(p.pads.map((q) => q.net).filter(live))]; if (/NetTie|Net_Tie/i.test(p.lib)) return ns.filter(isGnd).length >= 2; return ns.length === 2 && ns.every(isGnd) && (/^(NT|JP|SB|FB|L|R|TP|J|F)\d/i.test(p.ref) || /Jumper|Bridge/i.test(p.lib) || (p.pads.length === 2 && ohms(p.value) === 0)) && (!/^R\d/.test(p.ref) || (ohms(p.value) ?? 9) <= 1); };
+  // A ground tied to a section that stays apart on purpose (GNDPWR, GND_ISO) belongs to that section.
+  const section = b.nets.filter((n) => isGnd(n) && apart(n) && !/CHASSIS|EARTH|SHIELD|^PE$|^FG$|CGND/i.test(base(n)));
+  const joined = new Set([main, ...section]);
   for (let k = 0; k < 4; k++) for (const p of b.parts.filter(link)) { const ns = p.pads.map((q) => q.net).filter(live); if (ns.some((n) => joined.has(n))) ns.forEach((n) => joined.add(n)); }
   // Isolators, optocouplers, transformers, isolated DC-DC bricks and PoE controllers (their return is isolated by the PoE transformer).
-  const ISOLATED = /ISO|ADUM|SI86|SI87|PC817|EL817|LTV|TLP|OPTO|HCPL|ACPL|TRANSFORMER|ISOLAT|B0505|B\d{4}S|ROE|NME|NMA|DCH|MEJ|IB\d{4}|R1SE|TMA|TMR|THN|TEN\d|CRE1|RKZ|HLK|IRM-?\d|AC.?DC|PDQE|PDQ\d|URB\d|ULS|UWE|RECOM|TPS23\d\d|SI34\d\d|LTC42\d\d|AG9\d\d|MAX5\d\d\d.*POE/i;
+  const ISOLATED = /ISO|ADUM|SI86|SI87|PC817|EL817|LTV|TLP|OPTO|HCPL|ACPL|TRANSFORMER|ISOLAT|B0505|B\d{4}S|ROE|NME|NMA|DCH|MEJ|IB\d{4}|R1SE|TMA|TMR|THN|TEN\d|CRE1|RKZ|HLK|IRM-?\d|AC.?DC|PDQE|PDQ\d|URB\d|ULS|UWE|RECOM|TPS23\d\d|SI34\d\d|LTC42\d\d|AG9\d\d|MAX5\d\d\d.*POE|SI80\d\d|MAX149\d\d|ADM[23]\d{3}E?|EL3\d\d|RS\dK-|UCC2[13]\d{3}|SI82\d\d|3S7B|STGAP|TCMT\d|PM88\d\d|POE\d/i;
+  // A battery protector's VSS is the cell's own minus, held apart from the board's ground by its two MOSFETs until all is well.
+  const PROTECTOR = /DW01|DW03|FS312|FS326|S-?82\d\d|BQ29\d\d|BQ297|BQ76\d\d\d|AP9101|XB\d{4}|8205/i;
+  // The minus of a bridge rectifier is the zero of the supply behind it: a mains or PoE primary, or a winding of its own.
+  const BRIDGE = /(^|[^A-Z])(MB\d{1,3}[SMF]|DF\d+[SM]|GBU|GBJ|KBP|KBU|KBL|ABS\d|DB1\d\d|TO-?269|BRIDGE)/i;
+  const both = (p: Part) => p.pads.some((q) => joined.has(q.net));
+  // An op-amp that makes the ground (a buffered half supply): its output drives it.
+  const made = (g: string) => b.parts.some((p) => { const o = SINGLE.test(p.value) ? ['6'] : DUAL.test(p.value) ? ['1', '7'] : QUAD.test(p.value) ? ['1', '7', '8', '14'] : []; return o.length > 0 && p.pads.some((q) => o.includes(q.num) && q.net === g); });
+  // A second circuit on the same board: nothing but connectors, transformers, relays, isolators and a capacitor across
+  // the gap (a Y capacitor, a spark gap) between the parts on this ground and those on the other.
+  const across = (p: Part) => ISOLATED.test(ident(p)) || CONNECTOR(p) || /^(T|TR|K|RLY|RL|OK|OC|SG|E)\d/i.test(p.ref) || /^X\d.*(SCREW|TERMINAL)/i.test(`${p.ref} ${p.lib}`) || (/^C[A-Z]*\d/i.test(p.ref) && /\bY[12]\b|\d\s?KV/i.test(p.value));
+  const meets = (g: string) => {
+    const at = new Map<string, Part[]>();
+    for (const p of b.parts) for (const n of new Set(p.pads.map((q) => q.net).filter(live))) at.set(n, [...(at.get(n) ?? []), p]);
+    const seen = new Set([g]), todo = [g];
+    while (todo.length) for (const p of at.get(todo.pop()!) ?? []) {
+      // A connector that brings this circuit its supply or a signal, with its ground pin on the other ground.
+      if (CONNECTOR(p) && both(p) && !p.pads.some((q) => q.net === g)) return true;
+      if (across(p)) continue;
+      for (const q of p.pads) { if (!live(q.net)) continue; if (joined.has(q.net)) return true; if (!seen.has(q.net)) { seen.add(q.net); todo.push(q.net); } }
+    }
+    return false;
+  };
   for (const g of grounds.filter((n) => !joined.has(n))) {
     if (/\d$/.test(base(g)) && base(g) !== base(main)) continue;
+    if (vssSupply(b, g)) continue;
     const on = b.parts.filter((p) => p.pads.some((q) => q.net === g));
-    if (on.some((p) => ISOLATED.test(ident(p)) || /^T\d/.test(p.ref))) continue;
+    if (on.some((p) => ISOLATED.test(ident(p)) || PROTECTOR.test(p.value) || BRIDGE.test(ident(p)) || /^T\d/.test(p.ref)) || made(g)) continue;
+    // A dev board with a pin on each joins them on itself.
+    if (on.some((p) => both(p) && (DEVBOARD.test(ident(p)) || /TEENSY|ARDUINO/i.test(ident(p))))) continue;
+    // A connector's shell, open or joined to ground through a resistor or a capacitor, is not a ground anything runs on.
+    const shell = on.some((p) => !CONNECTOR(p)) || on.every((p) => p.pads.filter((q) => q.net === g).every((q) => /^(S\d*|SH\w*|MP\d*|M\d|MH\d*|G\d*|EP|TAB)$/i.test(q.num) || pinNames(q).some((t) => /SHIELD|SHELL|SHLD|MOUNT|CHASSIS/.test(t))));
+    if (shell && on.some(CONNECTOR) && on.every((p) => CONNECTOR(p) || (/^(R|C|FB|L)\d/.test(p.ref) && both(p)))) continue;
+    if (on.length > 1 && !on.some((p) => CONNECTOR(p) && both(p)) && !meets(g)) continue;
+    // SGND and PGND on a board with a transformer or an optocoupler: the secondary and primary sides of a mains supply.
+    if (/^(SGND|PGND)$/i.test(base(g)) && /^(SGND|PGND)$/i.test(base(main)) && b.parts.some((p) => (/^T\d/.test(p.ref) && new Set(p.pads.map((q) => q.net).filter(live)).size >= 4) || /OPTO|PC817|EL817|LTV-?8|TLP\d|TRANSFORMER/i.test(ident(p)))) continue;
     // A connector on it may bring the join from off the board (a test jig grounded through its cable): a warning then.
-    const offBoard = on.filter((p) => CONNECTOR(p));
-    out.push({ rule: 'wiring', severity: offBoard.length ? 'warn' : 'fail', title: base(g) === base(main) ? `${g} is not joined to ${main}` : `${base(g)} is not joined to ${base(main)}`, detail: `${on.length} ${on.length === 1 ? 'part sits' : 'parts sit'} on ${base(g)} (${on.slice(0, 5).map((p) => p.ref).join(', ')}${on.length > 5 ? '…' : ''}), and nothing on the board joins it to ${base(main)}: no net tie, 0 Ω link, ferrite or jumper. KiCad treats differently named nets as different${base(g) === base(main) ? ' (here a ground label local to its sheet, not the global power symbol)' : ''}, so the copper is never connected and everything on ${base(g)} floats. Add a net tie (or 0 Ω) where the two should meet, usually under the ADC or at the power entry.${offBoard.length ? ` If ${offBoard.map((p) => p.ref).join(', ')} bring${offBoard.length === 1 ? 's' : ''} it joined from off the board, it is fine as it is.` : ''}`, nets: [g, main], at: on[0]?.at });
+    const offBoard = on.filter((p) => CONNECTOR(p) || /^JACK\d/i.test(p.ref) || /TRRS|AudioJack|Jack_3\.5|PJ-?3\d\d/i.test(p.lib));
+    // A converter with pins on both (an MP3429's AGND beside its GND, a TPS546's AGND): many join the two inside,
+    // and their datasheets say whether the board should too. Worth a look, not a certain fault.
+    const inside = on.find((p) => p.pads.length >= 5 && p.pads.some((q) => joined.has(q.net)));
+    // One part alone with both grounds (a Pico's AGND pin, a Nucleo's connector) joins them itself, and so does the
+    // board across a connector that carries both: nothing here floats, so this is only worth knowing.
+    const elsewhere = (on.length === 1 && both(on[0])) || on.some((p) => CONNECTOR(p) && both(p));
+    out.push({ rule: 'wiring', severity: elsewhere ? 'info' : offBoard.length || inside ? 'warn' : 'fail', title: base(g) === base(main) ? `${g} is not joined to ${main}` : `${base(g)} is not joined to ${base(main)}`, detail: `${on.length} ${on.length === 1 ? 'part sits' : 'parts sit'} on ${base(g)} (${on.slice(0, 5).map((p) => p.ref).join(', ')}${on.length > 5 ? '…' : ''}), and nothing on the board joins it to ${base(main)}: no net tie, 0 Ω link, ferrite or jumper. KiCad treats differently named nets as different${base(g) === base(main) ? ' (here a ground label local to its sheet, not the global power symbol)' : ''}, so the copper is never connected and everything on ${base(g)} floats. Add a net tie (or 0 Ω) where the two should meet, usually under the ADC or at the power entry.${offBoard.length ? ` If ${offBoard.map((p) => p.ref).join(', ')} bring${offBoard.length === 1 ? 's' : ''} it joined from off the board, it is fine as it is.` : ''}${inside && !offBoard.length ? ` ${inside.ref} (${inside.value}) has pins on both: if its datasheet says the two grounds are joined inside the chip, it is fine as it is.` : ''}`, nets: [g, main], at: on[0]?.at });
   }
   return out;
 }
@@ -209,6 +274,20 @@ function canCrossings(b: Board): Finding[] {
   return out;
 }
 
+/** The end of a net's name that says which side of a resistor or protector it is on: USB_DP_R, USB_D-_ESD. */
+/**
+ * A net called VSS that is a supply, not ground, on a board that has a GND of its own: the L298N's 5 V logic supply
+ * is its VSS pin, a motor driver's designer writes VSS for the motor's supply, an op amp's V− goes to a negative VSS.
+ */
+function vssSupply(b: Board, net: string): boolean {
+  if (!/^VSS$/i.test(base(net)) || !b.nets.some((n) => /^GND$/i.test(base(n)))) return false;
+  const pins = b.parts.flatMap((p) => p.pads.filter((q) => q.net === net).map((q) => ({ p, n: pinNames(q)[0] ?? '' })));
+  if (pins.some(({ p, n }) => /^(A|D|P|S)?GND$/.test(n) || (/^VSS/.test(n) && !/L29\d/i.test(ident(p))))) return false;
+  // No pin names to go by, and two or more capacitors from it to GND: bypass capacitors, which two grounds never have.
+  if (pins.every(({ n }) => !n) && b.parts.filter((p) => /^C\d/.test(p.ref) && p.pads.some((q) => q.net === net) && p.pads.some((q) => /^GND$/i.test(base(q.net)))).length >= 2) return true;
+  return pins.some(({ p, n }) => /^(VDD|VCC|VS|VSA|VSB|VM|VIN|VSUP|V-|V\+)$/.test(n) || (/^VSS$/.test(n) && /L29\d/i.test(ident(p))));
+}
+const SIDE = /[_-](R|RES|SER|MCU|CHIP|IC|PROT|ESD|CONN|FILT)$/i;
 /**
  * A pin on a net named for the opposite line: a sensor's SDA on SCL1, a chip's USB_DM on USB_DP, an SPI
  * device's SDO on MOSI, a CAN transceiver's TXD on CAN_RX. The net names are the designer's intent; the
@@ -232,12 +311,20 @@ function nameCrossings(b: Board): Finding[] {
   // A mux or switch passes lines through and may name them either way, but its own I2C control pins are I2C.
   for (const p of b.parts.filter((x) => chipLike(x) && !PASS.test(ident(x)))) {
     for (const q of p.pads.filter((x) => live(x.net))) {
-      const roles = NET.filter(([, re]) => re.test(base(q.net))).map(([r]) => r);
+      const roles = NET.filter(([, re]) => re.test(base(q.net).replace(SIDE, ''))).map(([r]) => r);
       if (roles.length !== 1) continue;
       if (MUX.test(ident(p)) && roles[0] !== 'SDA' && roles[0] !== 'SCL') continue;
       const ns = pinNames(q), pr = PIN.filter(([, re]) => ns.some((t) => re.test(t)));
       if (pr.length !== 1 || pr[0][2] !== roles[0]) continue;
       const pin = ns.find((t) => pr[0][1].test(t));
+      // The names are crossed and the wires are not: the net's name has both ends' words (SDI/MOSI), or the pin at its other
+      // end, by its own name, is the one this pin belongs on (an FPGA's SDI on a flash chip's DO).
+      if (pr[0][0] === 'SDO' || pr[0][0] === 'SDI') {
+        const mate = pr[0][0] === 'SDO' ? /(^|_)(SDI|DI|SI|MISO|CIPO)\d?$/ : /(^|_)(SDO|DO|SO|MOSI|COPI)\d?$/;
+        if (mate.test(base(q.net).split('/').shift() ?? '') && base(q.net).includes('/')) continue;
+        if (/(^|_)(SDI[_/]MOSI|SDO[_/]MISO|MOSI[_/]SDI|MISO[_/]SDO)$/i.test(q.net)) continue;
+        if (b.parts.some((o) => o !== p && chipLike(o) && o.pads.some((x) => x.net === q.net && pinNames(x).some((t) => mate.test(t))))) continue;
+      }
       out.push({ rule: 'wiring', severity: 'warn', title: `${p.ref} ${pin} on ${base(q.net)}`, detail: `${p.ref} (${p.value}) has its ${pin} pin on ${base(q.net)}, a net named for the ${roles[0]} line: ${pr[0][0] === 'SDO' || pr[0][0] === 'SDI' ? `a device's ${pr[0][0] === 'SDO' ? 'data output belongs on MISO' : 'data input belongs on MOSI'}` : `${pr[0][0]} and ${roles[0]} are the two lines of the same bus, crossed`}. Either the wire goes to the wrong pin or the net is misnamed; check against ${p.value}'s datasheet and swap the pair.`, nets: [q.net], at: q.at });
     }
   }
@@ -304,16 +391,22 @@ function ledPolarity(b: Board): Finding[] {
   // A supply whose name gives no voltage (VDD_SW_IN, VCC) is taken as 3.3 V: enough to say which way an LED points.
   // Negative rails (-12V, VEE, -5V_A) count below ground: an LED from GND to -12 V points the right way.
   const volts = (n: string) => {
-    const v = railVolts(n), neg = /^-|^V(EE|NEG|SS_?NEG)|NEG/i.test(base(n));
-    if (v !== null && v > 0) return neg ? -v : v;
-    return /^\+?(VBUS|VCC|VDD|VSYS|VIN)/i.test(base(n)) && !/(DET|SENS|EN|PG|ADC|LED)/i.test(base(n)) ? 3.3 : /^V(EE|NEG)$/i.test(base(n)) ? -5 : null;
+    const v = railVolts(n), neg = /^-|^[A-Z]{0,2}-\d|_-\d|^V(EE|NEG|SS_?NEG)|NEG/i.test(base(n));
+    if (v !== null && v !== 0) return neg ? -Math.abs(v) : v;
+    // The input of a negative regulator (an LM7915), whatever its net is called.
+    if (v === null && b.parts.some((p) => /^(LM|L|MC|UA|KA|NJM)?79[ML]?\d{2}|^LM337/i.test(p.value) && p.pads.some((q) => q.net === n && pinNames(q).some((t) => /^V?IN?$|^INPUT$/.test(t))))) return -5;
+    // A virtual ground (VINGND, VGND, a mid-rail reference) is no supply.
+    return /^\+?(VBUS|VCC|VDD|VSYS|VIN)/i.test(base(n)) && !/(DET|SENS|EN|PG|ADC|LED|GND|REF|MID)/i.test(base(n)) ? 3.3 : /^V(EE|NEG)$|^-[A-Z]/i.test(base(n)) ? -5 : null;
   };
   const ends = (p: Part) => {
     const ps = p.pads.filter((q) => live(q.net));
     if (new Set(ps.map((q) => q.net)).size !== 2) return null;
     const role = (q: Pad) => { const t = pinNames(q); return t.some((x) => /^(A|ANODE|\+)$/.test(x)) ? 'a' : t.some((x) => /^(K|C|CATHODE|-)$/.test(x)) ? 'k' : null; };
     let a = ps.find((q) => role(q) === 'a'), k = ps.find((q) => role(q) === 'k');
-    if ((!a || !k) && /^LED_(SMD|THT):/i.test(p.lib) && ps.every((q) => !q.fn || /^\d+$/.test(q.fn))) { k = ps.find((q) => q.num === '1'); a = ps.find((q) => q.num === '2'); }
+    // KiCad's own LED footprints: pad 1 is the cathode. Not a project library's copy (kbd:LED_0603, Antmicro's
+    // LED_0603_1608Metric_G): many number the anode 1, and only the drawing on the footprint says which.
+    // Nor a bare size (LED_0805), as the libraries of KiCad 4 and older called theirs: those came numbered both ways.
+    if ((!a || !k) && /^LED_(SMD|THT):/i.test(p.lib) && !/:LED_\d{4}$/.test(p.lib) && ps.every((q) => !q.fn || /^\d+$/.test(q.fn))) { k = ps.find((q) => q.num === '1'); a = ps.find((q) => q.num === '2'); }
     return a && k && a.net !== k.net ? { a, k } : null;
   };
   // The symbol's anode on pad 1 of a KiCad LED or diode footprint, whose pad 1 is the cathode (the marked
@@ -330,7 +423,7 @@ function ledPolarity(b: Board): Finding[] {
     const led = /LED/i.test(p.lib.split(':').pop() ?? '') || /LED/i.test(p.value);
     out.push({ rule: 'wiring', severity: 'fail', title: `${p.ref}: ${led ? 'LED' : 'diode'} reversed (anode on the footprint's cathode pad)`, detail: `${p.ref} (${p.value}) uses ${p.lib.split(':').pop()}, a KiCad footprint whose pad 1 is the cathode, the end the marking shows. Its symbol puts the anode (A) on pad 1 and the cathode on pad 2, so the part is assembled the wrong way round: ${led ? 'the LED never lights' : 'the diode conducts the wrong way'}. Use a symbol with K on pin 1 (KiCad's own LED and diode symbols), or swap the pin numbers.`, nets: [q1.net, q2.net], at: q1.at });
   }
-  const leds = b.parts.filter((p) => isLed(p) && !flipped.has(p)).map((p) => ({ p, e: ends(p) })).filter((x) => x.e) as { p: Part; e: { a: Pad; k: Pad } }[];
+  const leds = b.parts.filter((p) => isLed(p) && !/PHOTO/i.test(`${p.value} ${p.props?.Description ?? ''}`) && !flipped.has(p)).map((p) => ({ p, e: ends(p) })).filter((x) => x.e) as { p: Part; e: { a: Pad; k: Pad } }[];
   const alone = (n: string, keep: Part[]) => b.parts.filter((p) => !keep.includes(p) && p.pads.some((q) => q.net === n));
   for (const { p, e } of leds) {
     if (leds.some((x) => x.p !== p && x.e.a.net === e.k.net && x.e.k.net === e.a.net)) continue;
@@ -350,6 +443,8 @@ function ledPolarity(b: Board): Finding[] {
     if (aRail === null && !gnd(A)) { const on = alone(A, [p]); if (on.length === 1 && /^R\d/.test(on[0].ref)) { const o = on[0].pads.find((q) => q.net && q.net !== A)?.net ?? ''; if (!gnd(o)) aRail = volts(o); } }
     if (gnd(A) && !(kRail !== null && kRail < 0)) why = `its anode is on ${base(A)}`;
     else if (aRail !== null && aRail < 0 && (gnd(K) || (kRail !== null && kRail >= 0))) why = `its anode goes to ${aRail} V while its cathode sits ${gnd(K) ? 'on ground' : `at ${kRail} V`}`;
+    // Fed through its resistor from a rail as high, with its cathode on a switched output (12V_OUT1): lit while that output is low.
+    else if (kRail !== null && kRail > 0 && aRail !== null && aRail >= kRail && !via) continue;
     else if (kRail !== null && kRail > 0 && !aHigher && (aGround || volts(A) === null)) why = `its cathode goes to ${kRail} V${via ? ` (${base(on1(b, K, p))})` : ''}${via} while its anode ${aGround ? 'goes to ground' : `is on ${base(A)}, which sits no higher`}`;
     // Against its neighbours: LEDs sharing a node (a switched ground, a common anode) all meet it the same
     // way, so the one that meets it with the other pin is reversed.
@@ -359,7 +454,8 @@ function ledPolarity(b: Board): Finding[] {
       if (gnd(mine) || opp.length < 2 || same.length) continue;
       why = `the ${opp.length} other LEDs on ${base(mine)} (${opp.slice(0, 3).map((x) => x.p.ref).join(', ')}) have their ${theirs === 'a' ? 'cathode' : 'anode'} on it, and ${p.ref} its ${theirs === 'a' ? 'anode' : 'cathode'}`;
     }
-    if (!why) continue;
+    // A VSS that is the motor's supply, beside a GND.
+    if (!why || vssSupply(b, A)) continue;
     out.push({ rule: 'wiring', severity: 'fail', title: `${p.ref}: LED reversed`, detail: `${p.ref} (${p.value}) conducts from anode to cathode, but ${why}: it is the wrong way round and never lights. Swap its anode and cathode (in the symbol, or the footprint's pad 1 if the symbol is right).`, nets: [A, K], at: e.a.at });
   }
   // In a string, LEDs meet anode to cathode: two anodes (or two cathodes) alone on a node block the string.
@@ -412,6 +508,15 @@ function vbusBackfeed(b: Board): Finding[] {
     const k = d.pads.find((q) => pinNames(q).some((t) => /^(K|C|CATHODE)$/.test(t))) ?? (d.pads.every((q) => !q.fn || /^\d+$/.test(q.fn)) && /^Diode_(SMD|THT):/i.test(d.lib) ? d.pads.find((q) => q.num === '1') : undefined);
     const a = d.pads.find((q) => q !== k);
     if (!k || !a || !ports.has(k.net) || GND.test(base(a.net)) || ports.has(a.net)) continue;
+    // The anode has to be a source of power for the diode to feed VBUS: a rail by name or voltage, a connector, a
+    // battery or a regulator's output. A relay's flyback diode (its anode on the coil and the driving transistor)
+    // or a reset circuit's discharge diode (anode on an RC node) has its cathode on the supply on purpose.
+    const source = (railVolts(a.net) ?? 0) > 0 || rail(a.net) || b.parts.some((p) => p !== d && p.pads.some((q) => q.net === a.net) && (CONNECTOR(p) || /^(BT|BAT)\d/i.test(p.ref) || (chipLike(p) && p.pads.some((q) => q.net === a.net && (q.type === 'power_out' || pinNames(q).some((t) => /^V?OUT\d?$|^VO$/.test(t)))))));
+    // Nor does a reset line: Arduino's boards clamp theirs to the supply with a diode.
+    if (!source || /(^|[_/~{])N?RE?SE?T/i.test(base(a.net))) continue;
+    // Across a linear regulator, from its output back to its input: the usual protection for when the input is shorted
+    // or falls first. The output is the lower rail, so it never feeds the port.
+    if (b.parts.some((u) => /^(U|IC|VR)\d/i.test(u.ref) && u.pads.some((q) => q.net === k.net && pinNames(q).some((t) => /^V?IN\d?$|^VI$/.test(t))) && u.pads.some((q) => q.net === a.net && pinNames(q).some((t) => /^V?OUT\d?$|^VO$/.test(t))))) continue;
     const j = ports.get(k.net)!;
     out.push({ rule: 'wiring', severity: 'fail', title: `${d.ref}: feeds ${j.ref}'s VBUS from ${base(a.net)}`, detail: `${d.ref} (${d.value}) has its cathode on ${base(k.net)}, the VBUS of ${j.ref}, a device port (${/USB.?C|TYPE.?C/i.test(ident(j)) ? 'its CC pins pulled down by 5.1 kΩ: a sink' : 'a micro-B, mini-B or B receptacle'}), and its anode on ${base(a.net)}. It conducts from the board into the port: the board back-feeds the host or charger, and nothing comes in from the cable. A device must never drive VBUS; this looks like the diode of a power OR the wrong way round. Turn it so its anode is on ${base(k.net)}.`, nets: [k.net, a.net], at: k.at });
   }
@@ -448,7 +553,8 @@ function usbOpen(b: Board): Finding[] {
     if (GND.test(base(q.net)) || isPower(base(q.net)) || /VBUS|ID$/i.test(base(q.net))) continue;
     if (others(viaSeries(b, q.net, 100), p).length === 0) stray.push({ p, q });
   }
-  if (stray.length < 2) return out;
+  // A cellular module's USB is for its firmware and its logs: most boards leave it open.
+  if (stray.length < 2 || stray.every((x) => /^(SIM\d{3}|BG\d\d|E[CG]\d\d|A76\d\d|M\d\d$|SARA|LARA)/i.test(x.p.value))) return out;
   const u = stray[0].p, nets = [...new Set(stray.filter((x) => x.p === u).map((x) => x.q.net))];
   if (nets.length < 2) return out;
   for (const j of dead.slice(0, 1)) {
@@ -465,7 +571,7 @@ function usbOpen(b: Board): Finding[] {
  */
 function usbShield(b: Board): Finding[] {
   const bad: Part[] = [];
-  for (const j of b.parts.filter((x) => CONNECTOR(x) && /USB/i.test(ident(x)) && !/PLUG|HEADER|Pin_?Header|PinSocket/i.test(ident(x)))) {
+  for (const j of b.parts.filter((x) => CONNECTOR(x) && /USB/i.test(ident(x)) && !/PLUG|HEADER|Pin_?Header|PinSocket|JST/i.test(ident(x)))) {
     const wired = j.pads.filter((q) => live(q.net));
     if (wired.length < 3 || !wired.some((q) => GND.test(base(q.net)))) continue;
     const count = new Map<string, number>();
@@ -527,19 +633,32 @@ function fixedPins(b: Board): Finding[] {
   const out: Finding[] = [];
   // USB lines on a microcontroller pin that has no USB: STM32 (PA12/PA11, or PB15/PB14 on chips with a second
   // USB), ESP32-S2/S3 (GPIO20/19), ESP32-C3 (GPIO19/18), or any chip whose own USB_DP/USB_DM pins are left open.
-  const usbRole = (n0: string) => { const n = base(n0).replace(/\)$/, ''); return /USB|^D[+-]$|_D[+-]$/i.test(n) ? (/(D\+|DP|D_P|USB_?P)\d?$/i.test(n) ? '+' : /(D-|DM|DN|D_N|D_M|USB_?N)\d?$/i.test(n) ? '-' : null) : null; };
+  const usbRole = (n0: string) => { const n = base(n0).replace(/\)$/, '').replace(SIDE, ''); return /USB|^D[+-]$|_D[+-]$/i.test(n) ? (/(D\+|DP|D_P|USB_?P)\d?$/i.test(n) ? '+' : /(D-|DM|DN|D_N|D_M|USB_?N)\d?$/i.test(n) ? '-' : null) : null; };
   for (const p of b.parts.filter((x) => chipLike(x) && x.pads.length >= 16)) {
-    const own = p.pads.filter((q) => pinNames(q).some((t) => /^USB_?D[PM]$|^USB_?D[+-]$/.test(t)));
+    // A chip's own USB pins, high-speed ones included (USB_HS_DP, OTG_FS_DM, USB_OTG_HS_DP).
+    // A hub's upstream port is USB too (the XR22417's UP_D+ and UP_D-, beside USB1D+ to USB7D+).
+    const own = p.pads.filter((q) => pinNames(q).some((t) => /^(USB\d?_?((HS|FS|OTG)\d?_?){0,2}|OTG_?(HS|FS)_?)D[PM+-]$|^(UP|US|DN|DS|HOST|DEV)\d?_?D[PM+-]$|^D[PM+-]_?(UP|US|DN|DS)\d?$/.test(t)));
+    // Beside those, a hub's numbered ports (DP3, DM3) and a module's GPIO named for its USB job (IO20_USB_DP).
+    const usbPin = (q: Pad) => own.includes(q) || pinNames(q).some((t) => /^((GPIO|IO)\d+_)?USB_?D[PMN+-]$|^U?D[PMN+-]\d?$/.test(t));
     let ok: ((q: Pad, r: string) => boolean) | null = null;
-    if (own.length >= 2) ok = (q, r) => pinNames(q).some((t) => (r === '+' ? /^USB_?D[P+]$/ : /^USB_?D[M-]$/).test(t));
+    // The ESP32-P4's two full-speed ports sit on GPIO24/25 (USB-JTAG) and GPIO26/27, beside its high-speed pins.
+    const p4 = /ESP32-?P4/i.test(p.value);
+    if (own.length >= 2) ok = (q, r) => pinNames(q).some((t) => (r === '+' ? /^(USB\d?_?((HS|FS|OTG)\d?_?){0,2}|OTG_?(HS|FS)_?)D[P+]$/ : /^(USB\d?_?((HS|FS|OTG)\d?_?){0,2}|OTG_?(HS|FS)_?)D[M-]$/).test(t) || (p4 && (r === '+' ? /^(GPIO|IO)2[57]$/ : /^(GPIO|IO)2[46]$/).test(t)));
     // Small STM32s (F042, F070, G0 in 20 and 28 pins) can map PA11/PA12 onto the PA9/PA10 pins: "PA10[PA12]".
-    else if (/STM32[FGLHUC]/i.test(p.value)) ok = (q, r) => pinNames(q).some((t) => (r === '+' ? ['PA12', 'PB15'] : ['PA11', 'PB14']).some((x) => new RegExp(`(^|[^A-Z0-9])${x}(?!\\d)`).test(t)));
-    else if (/ESP32-S[23]/i.test(p.value)) ok = (q, r) => pinNames(q).some((t) => t === (r === '+' ? 'GPIO20' : 'GPIO19') || t === (r === '+' ? 'IO20' : 'IO19'));
+    // The STM32H7R and H7S put both USB ports on port M: OTG_FS on PM11/PM12, OTG_HS on PM6/PM5.
+    else if (/STM32H7[RS]/i.test(p.value)) ok = (q, r) => pinNames(q).some((t) => (r === '+' ? ['PM11', 'PM6'] : ['PM12', 'PM5']).some((x) => new RegExp(`(^|[^A-Z0-9])${x}(?!\\d)`).test(t)));
+    // The same chips named from KiCad's library, which calls those pins PA9 and PA10: the board can't tell.
+    // So does KiCad's symbol of a bigger STM32G0 (PA9 on pads 29 and 33, where 33 is PA11[PA9]).
+    else if ((p.named && /STM32(F0[47]\d[FG]|G0\d\d[FG]|C0\d\d[FG])/i.test(p.value)) || (/STM32G0/i.test(p.value) && !p.pads.some((q) => /(^|[^A-Z0-9])P?A1[12](?!\d)/i.test(q.fn ?? '')))) ok = (q, r) => pinNames(q).some((t) => (r === '+' ? /^P?A1[02]$/ : /^P?A(9|11)$/).test(t));
+    else if (/STM32[FGLHUC]/i.test(p.value)) ok = (q, r) => pinNames(q).some((t) => (r === '+' ? ['A12', 'B15'] : ['A11', 'B14']).some((x) => new RegExp(`(^|[^A-Z0-9])P?${x}(?!\\d)`).test(t)));
+    else if (/ESP32-S[23](?!\d)/i.test(p.value)) ok = (q, r) => pinNames(q).some((t) => t === (r === '+' ? 'GPIO20' : 'GPIO19') || t === (r === '+' ? 'IO20' : 'IO19'));
     else if (/ESP32-C3/i.test(p.value)) ok = (q, r) => pinNames(q).some((t) => t === (r === '+' ? 'GPIO19' : 'GPIO18') || t === (r === '+' ? 'IO19' : 'IO18'));
     if (!ok || !p.pads.some((q) => q.fn)) continue;
-    for (const q of p.pads.filter((x) => live(x.net))) {
+    // An RP2040 or RP2350 whose own USB is in use runs a second port on two GPIOs, in its PIO.
+    if (/RP2040|RP235\d/i.test(p.value) && own.length >= 2 && own.every((q) => live(q.net))) continue;
+    for (const q of p.pads.filter((x) => live(x.net) && pinNames(x).length)) {
       const r = usbRole(q.net);
-      if (!r || ok(q, r) || own.includes(q)) continue;
+      if (!r || ok(q, r) || usbPin(q)) continue;
       const swapped = ok(q, r === '+' ? '-' : '+');
       out.push({ rule: 'wiring', severity: 'fail', title: `${p.ref} ${pinNames(q)[0]} on ${base(q.net)}${swapped ? `: it is USB D${r === '+' ? '−' : '+'}` : ''}`, detail: `${base(q.net)} lands on ${p.ref}'s ${pinNames(q)[0]}, which ${swapped ? `is its USB D${r === '+' ? '−' : '+'}: D+ and D− are swapped at the chip, and the host sees nothing (or a low-speed device that fails). Swap the two lines` : 'has no USB'}${swapped ? '. ' : ': '}${p.value}'s USB D${r} is ${/STM32/i.test(p.value) ? (r === '+' ? 'PA12 (PB15 on a second USB)' : 'PA11 (PB14 on a second USB)') : /ESP32-S/i.test(p.value) ? (r === '+' ? 'GPIO20' : 'GPIO19') : /ESP32-C3/i.test(p.value) ? (r === '+' ? 'GPIO19' : 'GPIO18') : `its USB_D${r === '+' ? 'P' : 'M'} pin`}.${swapped ? '' : ' The USB peripheral cannot be moved to another pin, so the port never works. Move the line to the USB pin.'}`, nets: [q.net], at: q.at });
     }
@@ -547,7 +666,7 @@ function fixedPins(b: Board): Finding[] {
   // A classic ESP32's GPIO34 to 39 (SENSOR_VP, SENSOR_VN) are inputs only: no output driver, no pull-ups. A net
   // that something must drive from there (an LED, a TX, a clock, a chip select, a relay) cannot work.
   for (const p of b.parts.filter((x) => /ESP32-WROOM-32|ESP32-WROVER|ESP32-D0WD|ESP32-SOLO|ESP32-PICO|ESP32-DEVKIT|NODEMCU-32/i.test(ident(x)) && !/ESP32-(S|C|H)\d/i.test(x.value))) {
-    for (const q of p.pads.filter((x) => live(x.net) && pinNames(x).some((t) => /^(GPIO|IO)3[4-9]$|^SENSOR_V[PN]$|^SV[PN]$/.test(t)))) {
+    for (const q of p.pads.filter((x) => live(x.net) && !GND.test(base(x.net)) && pinNames(x).some((t) => /^(GPIO|IO)3[4-9]$|^SENSOR_V[PN]$|^SV[PN]$/.test(t)))) {
       const n = base(q.net);
       const drives = /(^|[_/-])(TXD?\d?|LED\w*|SCL|SDA|MOSI|SCK|SCLK|LRCLK|BCLK|WS|DOUT|CS|NSS|RELAY\w*|PWM\w*|BUZZ\w*|MOTOR\w*|DE|RE|EN)(\d|_|$)/i.test(n) && !/RX|IN$|SENS|ADC|BTN|BUTTON|IRQ|INT/i.test(n);
       const led = b.parts.some((x) => /^(D|LED)\d/.test(x.ref) && /LED/i.test(ident(x)) && x.pads.some((y) => y.net === q.net));
@@ -559,7 +678,7 @@ function fixedPins(b: Board): Finding[] {
     const bad: { q: Pad; role: string; pin: string; net: string }[] = [];
     for (const q of p.pads.filter((x) => live(x.net))) {
       const nr = netRole(q.net), pr = pinRoles(p, q);
-      if (!nr || !pr) continue;
+      if (!nr || !pr || (/^S(DA|CL)$/.test(nr) && displaySpi(b, q.net))) continue;
       if (PAIR[pr[0]] === nr) bad.push({ q, role: nr, pin: pr[1], net: q.net });
     }
     if (!bad.length) continue;
@@ -587,12 +706,20 @@ function heldOff(b: Board): Finding[] {
       const fn = (q.fn ?? '').toUpperCase().replace(/_\d+$/, '');
       const kind = RESET.test(fn) ? 'reset' : ENABLE.test(fn) ? 'enable' : null;
       if (!kind || said.has(q.net)) continue;
+      // XRES is a reset on Cypress and Infineon parts only. Elsewhere it is the external resistor that sets a bias (MAX96714, 402 Ω).
+      if (/^X_?RES$/.test(fn) && !/PSOC|CY8C|CYBL|CYW|CYT\d|CYUSB|CY7C|PMG1/i.test(ident(u))) continue;
+      // A charger's EN1/EN2 (BQ2407x) pick the input current limit, and its CE pin is the enable: low is a setting.
+      // One of a two-channel driver's enables held low, beside another that is not: a channel left off on purpose.
+      if (/^EN_?\d$/.test(fn) && u.pads.some((x) => x !== q && x.net !== q.net && live(x.net) && !GND.test(base(x.net)) && /^EN_?\d$/.test((x.fn ?? '').toUpperCase().replace(/_\d+$/, ''))
+        && b.parts.some((p) => p !== u && p.pads.some((y) => y.net === x.net) && !(isR(p) && p.pads.some((y) => GND.test(base(y.net))))))) continue;
+      if (/^EN_?\d$/.test(fn) && (/BQ240\d\d|BQ2406\d|BQ2407\d/i.test(ident(u)) || u.pads.some((x) => pinNames(x).some((t) => /^N?CE$/i.test(t.replace(/[~{}]/g, '')))))) continue;
       const others = b.parts.filter((p) => p !== u && p.pads.some((x) => x.net === q.net));
       const down = others.filter((p) => isR(p) && p.pads.some((x) => GND.test(base(x.net))) && (ohms(p.value) ?? 0) >= 100);
       if (!down.length) continue;
       // Anything that could pull it high: a resistor anywhere else, another chip, a transistor or diode, a
       // switch or jumper not to ground, a supply output, or another pin of the same chip (a PG output).
-      const pullsUp = others.some((p) => (isR(p) && !down.includes(p)) || chipLike(p) || /^(Q|T|D|U|IC|K|RN)\d/i.test(p.ref) || (/^(SW|S|JP|BTN|K)\d/i.test(p.ref) && p.pads.some((x) => live(x.net) && x.net !== q.net && !GND.test(base(x.net)))))
+      // A controller module soldered on (a Teensy as A1, an Arduino Nano) drives it too.
+      const pullsUp = others.some((p) => (isR(p) && !down.includes(p)) || chipLike(p) || /^(Q|T|D|U|IC|K|RN|A|M|MOD|MODULE)\d/i.test(p.ref) || /TEENSY|ARDUINO|PICO|NUCLEO|FEATHER|XIAO|DEVKIT|ESP32|MODULE/i.test(ident(p)) || (/^(SW|S|JP|BTN|K)\d/i.test(p.ref) && p.pads.some((x) => live(x.net) && x.net !== q.net && !GND.test(base(x.net)))))
         || u.pads.some((x) => x !== q && x.net === q.net && (x.fn ?? '').replace(/_\d+$/, '') !== (q.fn ?? '').replace(/_\d+$/, '')) || b.parts.some((p) => p.pads.some((x) => x.net === q.net && x.type === 'power_out'));
       if (pullsUp) continue;
       said.add(q.net);
@@ -618,11 +745,26 @@ function shorts(b: Board): Finding[] {
     const [a, z] = p.pads.filter((q) => q.net).map((q) => q.net);
     if (!live(a) || a !== z || GND.test(base(a)) || /^\s*(DNP|DNF|DNI|NC|NOPOP|N\.C\.)\b|[\s_(]DNP\b/i.test(p.value)) continue;
     const what = /^C/.test(p.ref) ? 'capacitor' : /^R/.test(p.ref) ? 'resistor' : 'inductor';
-    out.push({ rule: 'wiring', severity: 'warn', title: `${p.ref} (${p.value}): both ends on ${base(a)}`, detail: `Both pads of ${p.ref}, a ${what}, are on ${base(a)}: it is shorted out and does nothing${what === 'capacitor' ? ' (a decoupling capacitor needs its other end on ground)' : what === 'resistor' ? ' (a divider or pull-up drawn to the wrong net: a feedback divider with its top resistor shorted puts the output on the feedback pin)' : ''}. Check where its other end was meant to go.`, nets: [a], at: p.at });
+    // A 0 Ω link whose two nets became one changes nothing.
+    out.push({ rule: 'wiring', severity: what === 'resistor' && ohms(p.value) === 0 ? 'info' : 'warn', title: `${p.ref} (${p.value}): both ends on ${base(a)}`, detail: `Both pads of ${p.ref}, ${what === 'inductor' ? 'an' : 'a'} ${what}, are on ${base(a)}: it is shorted out and does nothing${what === 'capacitor' ? ' (a decoupling capacitor needs its other end on ground)' : what === 'resistor' ? ' (a divider or pull-up drawn to the wrong net: a feedback divider with its top resistor shorted puts the output on the feedback pin)' : ''}. Check where its other end was meant to go.`, nets: [a], at: p.at });
+  }
+  // A fuse, diode or LED with both ends on one net: the net runs past it. Not a fuse clip, whose pads are one contact.
+  for (const p of b.parts.filter((x) => /^(F|PTC|D|LED)\d/i.test(x.ref) && x.pads.length === 2 && live(x.pads[0].net) && x.pads[0].net === x.pads[1].net)) {
+    const fuse = /^(F|PTC)/i.test(p.ref), n = p.pads[0].net;
+    if ((fuse && !/(Fuse|^F|^PTC)_?\d{4}_/i.test(p.lib.split(':').pop() ?? '')) || /^\s*(DNP|DNF|DNI|NC)\b/i.test(p.value)) continue;
+    out.push({ rule: 'wiring', severity: 'warn', title: `${p.ref} (${p.value}): both ends on ${base(n)}`, detail: fuse ? `Both pads of ${p.ref} are on ${base(n)}: the copper runs around the fuse, so all the current does too, and it can never open the circuit. Split the net: the supply's side on one pad, the board's on the other, each with its own name.` : `Both pads of ${p.ref} are on ${base(n)}, so it is shorted out and does nothing. Check where its other end was meant to go.`, nets: [n], at: p.at });
+  }
+  // Resistors with both ends on ground: the other end's label was left off, or two rows of a table got one net.
+  const idle = b.parts.filter((x) => /^R\d/.test(x.ref) && x.pads.length === 2 && live(x.pads[0].net) && x.pads[0].net === x.pads[1].net && GND.test(base(x.pads[0].net)) && (ohms(x.value) ?? 0) >= 1 && !/DNP|DNF|DNI|JUMPER/i.test(`${x.value} ${x.lib}`));
+  if (idle.length) {
+    const refs = idle.map((p) => p.ref).sort((x, y) => x.localeCompare(y, undefined, { numeric: true })), n = base(idle[0].pads[0].net);
+    out.push({ rule: 'wiring', severity: 'warn', title: `${refs.length === 1 ? `${refs[0]} (${idle[0].value})` : `${refs.length} resistors (${refs.slice(0, 3).join(', ')}${refs.length > 3 ? '…' : ''})`}: both ends on ${n}`, detail: `Both pads of ${refs.length === 1 ? refs[0] : `each of ${refs.join(', ')}`} are on ${n}: no current ever flows through ${refs.length === 1 ? 'it' : 'them'}. One end was meant for a signal (a pull-down's pin, a divider's middle, a ladder's step). Check the schematic there: a wire that crosses a ground symbol joins it.`, nets: [idle[0].pads[0].net], at: idle[0].at });
   }
   // A ground pin on a supply while the chip's other ground pins are on ground: the supply is shorted through the chip.
   for (const u of b.parts.filter((p) => chipLike(p))) {
-    const gp = u.pads.filter((q) => live(q.net) && /^(GND|VSS|DGND|PGND|AGND|SGND|VSSA|GNDA|GNDD)\d*$/.test(pinNames(q)[0] ?? ''));
+    // On a chip that names its ground pins GND, a VSS pin is a supply (the L293D's logic supply is VSS, pin 16).
+    const named = u.pads.some((q) => /^GND\d*$/.test(pinNames(q)[0] ?? ''));
+    const gp = u.pads.filter((q) => live(q.net) && /^(GND|VSS|DGND|PGND|AGND|SGND|VSSA|GNDA|GNDD)\d*$/.test(pinNames(q)[0] ?? '') && !(named && /^VSS$/.test(pinNames(q)[0] ?? '')));
     const on = gp.filter((q) => GND.test(base(q.net))), bad = gp.filter((q) => !GND.test(base(q.net)) && ((railVolts(q.net) ?? 0) > 0 || rail(q.net)));
     if (!on.length || !bad.length) continue;
     out.push({ rule: 'mcu', severity: 'fail', title: `${u.ref} (${u.value}): a ${pinNames(bad[0])[0]} pin on ${base(bad[0].net)}`, detail: `${u.ref}'s ${pinNames(bad[0])[0]} pin (pad ${bad[0].num}) is on ${base(bad[0].net)} while its other ground pins are on ${base(on[0].net)}. Ground pins are joined inside the chip, so this shorts ${base(bad[0].net)} to ground through it at power-up. Put it on ground.`, nets: [bad[0].net, on[0].net], at: bad[0].at });
@@ -642,6 +784,9 @@ function shorts(b: Board): Finding[] {
     for (const [n, qs] of byName) {
       const g = qs.filter((q) => GND.test(base(q.net))), r = qs.filter((q) => !GND.test(base(q.net)));
       if (!g.length) continue;
+      // A logic chip whose symbol calls its ground pin Vdd too (a 4066 with Vdd on 7 and 14): ground belongs on that corner.
+      const corner = u.pads.filter((q) => /^\d+$/.test(q.num)).length / 2;
+      if (r.length && g.every((q) => +q.num === corner) && /^(CD|HEF|HCF|TC|MC1)?4[05]\d\d|^(SN)?74/i.test(u.value)) continue;
       if (!r.length) {
         // Every pin of this supply on ground while the chip's other supplies are powered: that part of it is dead.
         const fed = [...byName].filter(([m, xs]) => m !== n && xs.some((q) => !GND.test(base(q.net)))).map(([m, xs]) => [m, xs.find((q) => !GND.test(base(q.net)))!] as const);
@@ -669,7 +814,8 @@ function shorts(b: Board): Finding[] {
     if (q) out.push({ rule: 'wiring', severity: 'fail', title: `${j.ref}: VBUS on ${base(q.net)}`, detail: `${j.ref}'s VBUS pin is on ${base(q.net)}, a ${railVolts(q.net)} V rail. The cable brings 5 V there: it goes straight into every ${railVolts(q.net)} V part and back into the regulator, and kills them. VBUS belongs on the 5 V input that feeds the regulator.`, nets: [q.net], at: q.at });
   }
   // A push button with one side on a supply and the other on ground: pressing it shorts the supply.
-  for (const sw of b.parts.filter((p) => /^(SW|S|BTN|K|KEY)\d/i.test(p.ref) && !/RELAY|SLIDE|SPDT|DPDT|TOGGLE|DIP|ROTARY|ENCODER/i.test(ident(p)))) {
+  // A connector is not a button, whatever its reference: a backplane's slot connectors named S3J3 carry VCC and GND.
+  for (const sw of b.parts.filter((p) => /^(SW|S|BTN|K|KEY)\d/i.test(p.ref) && !/RELAY|SLIDE|SPDT|DPDT|TOGGLE|DIP|ROTARY|ENCODER/i.test(ident(p)) && !CONNECTOR(p))) {
     const ns = [...new Set(sw.pads.map((q) => q.net).filter(live))];
     if (ns.length !== 2) continue;
     const g = ns.find((n) => GND.test(base(n))), r = ns.find((n) => !GND.test(base(n)) && ((railVolts(n) ?? 0) > 0 || rail(n)));
@@ -693,6 +839,8 @@ function shorts(b: Board): Finding[] {
   for (const u of b.parts.filter((p) => chipLike(p) && p.pads.length >= 5 && p.pads.some((q) => /^(V?FB|VOS|BST|BS|BOOT|CB)$/.test((pinNames(q)[0] ?? '').replace(/[_{}]/g, ''))))) {
     const sw = u.pads.find((q) => live(q.net) && /^(SW|LX|PH)$/.test(pinNames(q)[0] ?? ''));
     if (!sw) continue;
+    // Power modules carry their inductor inside (TPSM365R6, LMZM, MPM, LTM, MAXM): their SW pin is a test point.
+    if (/TPSM\d|LMZM?\d|TLVM\d|MPM\d|LTM\d|MAXM\d|MUN\d|RPM\d|RPX-|TPS8\d{4}|ISL8\d{3}M|BMR\d|FS\d{4}|MYMGK|MIC28\d{3}M/i.test(ident(u))) continue;
     // The inductor by its ref (L), or any two-pad part there that is not a capacitor, resistor or diode (some libraries give inductors a U ref).
     const ind = b.parts.some((p) => p !== u && p.pads.some((q) => q.net === sw.net) && (/^L\d/.test(p.ref) || (p.pads.filter((q) => live(q.net)).length === 2 && !/^(C|R|D|TP|FB)\d/i.test(p.ref))));
     if (ind) continue;
@@ -707,8 +855,10 @@ function shorts(b: Board): Finding[] {
     for (const u of b.parts.filter((p) => chipLike(p) && !/POLOLU|MODULE|BREAKOUT|BOARD/i.test(ident(p)) && p.pads.some((q) => /^(V?OUT\d?|SW\d?|LX\d?|VO)$/i.test((q.fn ?? '').trim())))) {
       const en = u.pads.find((q) => /^(EN|ENABLE|CE|SHDN|EN\d|ON)$/i.test((q.fn ?? '').trim().replace(/[~{}]/g, '')));
       if (!en || (live(en.net) && (count.get(en.net) ?? 0) > 1) || u.pads.filter((q) => live(q.net)).length < 3) continue;
+      // An optocoupler's enable (6N137) has its pull-up inside.
+      if (OPEN_RUNS.test(ident(u)) || /6N13\d|HCPL|ACPL/i.test(u.value)) continue;
       const name = (en.fn ?? '').trim().replace(/[~{}]/g, '');
-      out.push({ rule: 'power', severity: 'warn', title: `${u.ref} (${u.value}): ${name} left floating`, detail: `${u.ref}'s enable pin (${name}, pad ${en.num}) ${live(en.net) ? `is on ${base(en.net)}, which reaches nothing else` : 'is on no net'}. Left open, an enable input picks up noise and the regulator turns on and off at random (only some have a pull-up or pull-down inside, and their datasheets still say not to float it). Tie it to the input supply for always on, or to the pin that controls it, with a pull-down if that pin starts as an input.`, nets: live(en.net) ? [en.net] : [], at: en.at });
+      out.push({ rule: 'power', severity: 'warn', title: `${u.ref} (${u.value}): ${name} left floating`, detail: `${u.ref}'s enable pin (${name}, pad ${en.num}) ${live(en.net) ? `is on ${base(en.net)}, which reaches nothing else` : 'is on no net'}. Left open, an enable input picks up noise and the regulator turns on and off at random (a few have a pull-up inside and may stay open: this part's datasheet says). Tie it to the input supply for always on, or to the pin that controls it, with a pull-down if that pin starts as an input.`, nets: live(en.net) ? [en.net] : [], at: en.at });
     }
   }
   // A battery holder or battery connector with pins named + and −, put in backwards.
@@ -720,17 +870,25 @@ function shorts(b: Board): Finding[] {
   // A capacitor between two different supplies: a decoupling capacitor whose ground end went to another rail.
   for (const c of b.parts.filter((p) => /^C\d/.test(p.ref) && p.pads.filter((q) => live(q.net)).length === 2)) {
     const [a, z] = c.pads.filter((q) => live(q.net)).map((q) => q.net);
-    const rv = (n: string) => railVolts(n) ?? (/VBUS/i.test(base(n)) && !/DET|SENS|SNS|MON|ADC|DIV/i.test(base(n)) ? 5 : null);
+    // Not a gate named for the supply it switches (20V_GATE), nor the return of an isolated supply (3V3-_POE).
+    const rv = (n: string) => (/GATE|\dV\d*-(_|$)/i.test(base(n)) ? null : railVolts(n)) ?? (/VBUS/i.test(base(n)) && !/DET|SENS|SNS|MON|ADC|DIV/i.test(base(n)) ? 5 : null);
     const va = rv(a), vz = rv(z);
     if (a === z || va === null || vz === null || va <= 0 || vz <= 0 || va === vz || /DNP|DNF|NC$/i.test(c.value)) continue;
     out.push({ rule: 'wiring', severity: 'warn', title: `${c.ref} (${c.value}): between ${base(a)} and ${base(z)}`, detail: `${c.ref} sits between two supplies, ${base(a)} and ${base(z)}, not from a supply to ground. As decoupling it does nothing for either rail (it only couples one's noise onto the other), and at power-up it pulls the later rail up with the first. Its other end belongs on ground.`, nets: [a, z], at: c.at });
   }
+  // A project library whose own LEDs show pad 1 is their anode (pad 2 on a net named for the cathode, LEDK_D12, or on
+  // ground): its diode footprints are numbered the same way, so pad 1 is no cathode there.
+  const anode1 = new Set(b.parts.filter((p) => /^(D|LED)\d/i.test(p.ref) && /LED/i.test(ident(p)) && !/^(LED_SMD|LED_THT|Diode_SMD|Diode_THT):/.test(p.lib) && p.pads.length === 2 && p.pads.every((q) => !q.fn || /^\d+$/.test(q.fn))).filter((p) => {
+    const q1 = p.pads.find((q) => q.num === '1'), q2 = p.pads.find((q) => q.num === '2');
+    return !!q1 && !!q2 && live(q1.net) && live(q2.net) && !GND.test(base(q1.net)) && (GND.test(base(q2.net)) || /(^|[_-])LED_?K|(^|[_-])K(_|\d*$)|CATHODE/i.test(base(q2.net)));
+  }).map((p) => p.lib.split(':')[0]));
   // A bootstrap diode reversed: a gate driver's or buck's BST/BOOT capacitor is charged from a supply through a
   // diode whose cathode is on the BST node. With the anode on BST and the cathode on the supply, the capacitor
   // never charges (and when the switch node rises, BST pulls the supply up through the diode).
   const BST = /(^|[_/])(BST|BOOT|BOOTSTRAP|CBOOT|HB|VB)([_-]?[A-Z]|[_-]?\d{1,2}|_[A-Z0-9]{2})?$/i;
   for (const d of b.parts.filter((p) => /^D\d/.test(p.ref) && !/LED/i.test(ident(p)) && p.pads.filter((q) => live(q.net)).length === 2 && !/SMAJ|SMBJ|SMCJ|SMF\d|P6KE|P4SMA|1SMA|SM6T|TVS/i.test(ident(p)))) {
     const byFn = (re: RegExp) => d.pads.find((q) => re.test((q.fn ?? '').toUpperCase()));
+    if (!d.pads.some((q) => q.fn) && anode1.has(d.lib.split(':')[0])) continue;
     const k = byFn(/^(K|C|CATHODE)$/) ?? (d.pads.some((q) => q.fn) ? undefined : d.pads.find((q) => q.num === '1'));
     const a = byFn(/^(A|ANODE)$/) ?? (d.pads.some((q) => q.fn) ? undefined : d.pads.find((q) => q.num === '2'));
     if (!k || !a || !live(k.net) || !live(a.net) || !BST.test(base(a.net)) || BST.test(base(k.net))) continue;
@@ -765,14 +923,33 @@ function shorts(b: Board): Finding[] {
       out.push({ rule: 'wiring', severity: 'warn', title: `${who}: bootstrap capacitor from ${base(sup)} to ${base(sw)}`, detail: `${c.ref} runs from the supply ${base(sup)} to the switch node ${base(sw)}${bad.length > 1 ? ` (and ${bad.length - 1} more the same way)` : ''}. A bootstrap capacitor goes between the driver's BST/BOOT pin and the switch node, so it rides above the switch node and lifts the high-side gate above the supply. From the supply it never charges above it: the high-side switch never turns fully on. Connect it to the BST pin (and check that pin is not tied to the supply).`, nets: [sup, sw], at: c.at });
     }
   }
-  const TVS = /SMAJ|SMBJ|SMCJ|SMF\d|P6KE|P4SMA|1SMA|SM6T|SD05|SD12|SD24|ESD5V|PESD5V0S1|ESD9|TVS/i;
-  for (const d of b.parts.filter((p) => /^D\d/.test(p.ref) && p.pads.filter((q) => live(q.net)).length === 2 && TVS.test(ident(p)) && !/\dCA|CA$|BIDIR|_BI|-BI/i.test(p.value))) {
+  const TVS = /SMAJ|SMBJ|SMCJ|SMF\d|P6KE|P6SMB|P4SMA|1SMA|SM6T|SD05|SD12|SD24|ESD5V|PESD5V0S1|ESD9|TVS/i;
+  // Two-way parts by their numbers: SMAJ5.0CA, Nexperia PESD5V0S1BA/BB/BL, Infineon ESD5V0S1B and ESD5V0L1B, LRC LESD5D5.0C; KiCad's own D_TVS symbol.
+  const BIDI = /\dCA|CA$|CA_|BIDIR|_BI|-BI|PESD\d+V\d+[SLX]\d?B|ESD\d+V\d+[SLD]\d?B|ESD9B|ESD8B|ESD7B|ESD5D\d+(\.\d)?C|^D_TVS(_Small|_Filled)*$/i;
+  // A bare family name (ESD5V0, TVS) gives no direction: many of them are two-way, so a reversed one is a question.
+  const BARE = /^(ESD|TVS)[\s_-]?(\d+V\d*)?$/i;
+  for (const d of b.parts.filter((p) => /^(D|Z|ZD|TVS)\d/.test(p.ref) && p.pads.filter((q) => live(q.net)).length === 2 && TVS.test(ident(p)) && !BIDI.test(p.value))) {
     const byFn = (re: RegExp) => d.pads.find((q) => re.test((q.fn ?? '').toUpperCase()));
+    if (!d.pads.some((q) => q.fn) && (anode1.has(d.lib.split(':')[0]) || /^tscircuit:/i.test(d.lib))) continue;
     const k = byFn(/^(K|C|CATHODE)$/) ?? (d.pads.some((q) => q.fn) ? undefined : d.pads.find((q) => q.num === '1'));
     const a = byFn(/^(A|ANODE)$/) ?? (d.pads.some((q) => q.fn) ? undefined : d.pads.find((q) => q.num === '2'));
+    // The two-way symbol (pins A1 and A2) on a part whose number says one-way: KiCad's footprint still puts the band on pad 1.
+    const pn = [d.value, ...Object.entries(d.props ?? {}).filter(([n]) => /mpn|part.?(no|num)/i.test(n)).map(([, v]) => v)];
+    const called = (n: string, re: RegExp) => d.pads.some((q) => q.num === n && pinNames(q).some((t) => re.test(t)));
+    if (called('1', /^A?1$/) && called('2', /^A?2$/) && /^Diode_SMD:D_(SM[ABCF]|SOD)/.test(d.lib) && /^(SM[ABC]J|SMF|P6SMB|P4SMA|1SMA|1SMB)J?\d+(\.\d+)?A?\b/i.test(d.value.trim()) && !pn.some((v) => /\dC(A|\b)|CA\b|CA-/i.test(v))) {
+      const band = d.pads.find((q) => q.num === '1')!, other = d.pads.find((q) => q.num === '2');
+      if (other && GND.test(base(band.net).replace(/^(SYS|PWR|POWER)_/, '')) && ((railVolts(other.net) ?? 0) > 0 || rail(other.net) || /(^|[_/])(VBUS|VIN|VCC|VDD|VBAT|VSYS|VRECT|VOUT|VMOT|PWR)([_/]|$)/i.test(base(other.net)))) {
+        out.push({ rule: 'wiring', severity: 'fail', title: `${d.ref} (${d.value}): one-way TVS with its band on ${base(band.net)}`, detail: `${d.value} is a one-way TVS (a two-way one ends in CA), but it is drawn with the two-way symbol, whose pins A1 and A2 have no polarity. On the footprint pad 1 is the cathode, the end with the band, and it is on ${base(band.net)}, with ${base(other.net)} on the anode. Fitted by the band it conducts at 0.7 V and shorts ${base(other.net)} to ground. Turn it round and use the one-way symbol, or order the CA version.`, nets: [band.net, other.net], at: band.at });
+        continue;
+      }
+    }
     // The anode on a supply, or on a net named as one (VBUS_PROT, VIN_RAW): not a negative rail.
     const pos = (n: string) => (railVolts(n) ?? 0) > 0 || rail(n) || (/(^|[_/])(VBUS|VIN|VCC|VDD|VBAT|VSYS|VMOT|VM|PWR|POWER)([_/]|$)/i.test(base(n)) && !/NEG|VEE|^-/i.test(base(n)) && (railVolts(n) ?? 0) >= 0);
     if (!k || !a || !GND.test(base(k.net)) || !pos(a.net)) continue;
+    if (BARE.test(d.value.trim())) {
+      out.push({ rule: 'wiring', severity: 'warn', title: `${d.ref} (${d.value}): cathode on ${base(k.net)}`, detail: `${d.ref}'s cathode pad (pad 1, the band) is on ${base(k.net)} and its anode on ${base(a.net)}. "${d.value}" names a family, not a part, and many parts in it are two-way, with no polarity. If the one you fit is one-way, it is in backwards: it conducts at 0.7 V and shorts ${base(a.net)} to ground. Check the full part number; for a one-way part, the cathode goes on the supply.`, nets: [k.net, a.net], at: k.at });
+      continue;
+    }
     out.push({ rule: 'wiring', severity: 'fail', title: `${d.ref} (${d.value}): reversed, cathode on ${base(k.net)}`, detail: `${d.ref} is a one-way TVS diode with its cathode on ${base(k.net)} and its anode on ${base(a.net)}. Backwards it conducts at 0.7 V like any diode: it shorts ${base(a.net)} to ground and burns, or holds the rail at 0.7 V. The cathode (the band) goes on the supply, the anode on ground.`, nets: [a.net, k.net], at: d.at });
   }
   return out;
@@ -784,8 +961,7 @@ function shorts(b: Board): Finding[] {
  * the drain on the supply (source and drain swapped, the same); an NPN with its collector on ground; a transistor's
  * base driven straight from a chip pin with no resistor; a relay's flyback diode with its anode on the supply.
  */
-const NMOS = /Q_NMOS|NMOS|N-?CH|PMV\d+(EN|UN|XN|ENE|UNE)|AO340[0-2]|SI230[02]|2N7002|BSS138|IRLML2502|IRLML6344|DMN\d|NTR4003|FDN337|IRLZ|AO440[0-6]|BSS123|NTK3134|IRF[0-9]|IRLB|SI2312/i;
-const PMOS = /Q_PMOS|PMOS|P-?CH|PMV\d+(XP|UP|EP|XPE|UPE)|AO340[17]|SI230[15]|DMG2305|DMP\d|IRLML6401|IRLML2244|NTR1P|FDN340|BSS84|SI2343|AO4407|WPM\d/i;
+const NMOS = /Q_NMOS|NMOS|N-?CH|PMV\d+(EN|UN|XN|ENE|UNE)|AO340[0-2]|SI230[02]|2N7002|BSS138|IRLML2502|IRLML6344|DMN\d|NTR4003|FDN337|IRLZ|AO440[0-6]|BSS123|NTK3134|IRFZ?[0-9]|IRLB|SI2312/i;
 const NPN = /Q_NPN|NPN|BC8[14][6-9]|BC5[45][6-9]|2N3904|MMBT3904|2N2222|MMBT2222|S8050|SS8050|BC817|BC337|MMBT4401|2N4401|PMBT3904|2SC\d/i;
 // Transistors with their base resistors built in (bias-resistor or "digital" transistors: ROHM DTC, onsemi MUN/LMUN, Nexperia PDTC).
 const DIGITAL = /DTC\d|DTA\d|[LM]?MUN\d|NSVMUN|PDTC|PDTA|DDTC|DDTA|RN[12]\d{3}|BCR\d|NSBC|EMH\d|UMH\d|PUMH|PEMH|PUMD|EMD\d|UMD\d|IMH\d|RT1N|RT1P|BRT\d/i;
@@ -796,6 +972,18 @@ function transistors(b: Board): Finding[] {
   // A ground-like source: another ground (a reverse-polarity FET in the return), or a negative input. Not a switched
   // return such as LED_GND or MOTOR_GND, which is what a low-side switch's drain goes to.
   const groundish = (n: string) => GND.test(base(n)) || /^(P|A|D|S|E|CHASSIS_?|SYS_?)?GND(PWR|_?IN|_?RAW|_?BAT|_?ISO|\d)?$|^GND_?(P|PWR|IN|RAW|BAT)$|^VSS|BATT?_?-|BAT_?N(EG)?$|NEG|-$|^V-|^(V|VIN|BAT|BATT|PWR|POWER|IN|INPUT|SUPPLY|DC)\w*_N$/i.test(base(n));
+  // A gate driven by a microcontroller pin (straight, or through a gate resistor), as "U1's GPIO5".
+  const logicPin = (net: string) => logicPinOn(b, net);
+  // The same, or a small transistor with its other end on ground that pulls the gate low.
+  const lowDrive = (net: string) => logicPin(net) ?? (() => {
+    const t = b.parts.find((p) => /^(Q|T)\d/i.test(p.ref) && p.pads.some((x) => x.net === net && /^[DC]$/.test(pinNames(x)[0] ?? '')) && p.pads.some((x) => GND.test(base(x.net)) && /^[SE]$/.test(pinNames(x)[0] ?? '')));
+    return t ? t.ref : null;
+  })();
+  // Two FETs back to back (sources joined) block both ways: neither is backwards.
+  const backed = (q: Part, src: string) => b.parts.some((p) => p !== q && /^(Q|T|M)\d/i.test(p.ref) && p.pads.some((x) => x.net === src && pinNames(x)[0] === 'S'));
+  // Where current comes in: a regulator's output, an inductor, a fuse, a connector or a battery on the net.
+  const sourceLike = (net: string, q: Part, load = false) => b.parts.some((p) => p !== q && p.pads.some((x) => x.net === net && (x.type === 'power_out' || /^(BT|BAT|F|L|FB)\d/i.test(p.ref) || (!load && CONNECTOR(p) && !/^TP\d/i.test(p.ref)) || (/^D\d/i.test(p.ref) && /^(K|C)$/.test(pinNames(x)[0] ?? '') && !ESD.test(ident(p))))));
+  const feedsFrom = (net: string, q: Part) => sourceLike(net, q) || b.parts.some((p) => p !== q && /^(U|IC|A|M|MOD)\d/i.test(p.ref) && p.pads.some((x) => x.net === net && /^(\+?5V|3V3|\+?3\.3V|VBUS|VOUT|OUT|VO|VSYS)$/.test(pinNames(x)[0] ?? '')));
   for (const q of b.parts.filter((p) => /^(Q|T|M)\d/i.test(p.ref))) {
     const id = ident(q), named = pin(q, 'G') && pin(q, 'D') && pin(q, 'S');
     // Without pin names, a SOT-23 MOSFET of a known part read by its JEDEC pad numbers.
@@ -803,15 +991,48 @@ function transistors(b: Board): Finding[] {
     const g = j?.g ?? pin(q, 'G'), d = j?.d ?? pin(q, 'D'), s = j?.s ?? pin(q, 'S');
     // A source on a battery's terminal is the reverse-polarity FET in the battery's return: drain to ground is right there.
     const onCell = (n: string) => b.parts.some((p) => /^(BT|BAT|B)\d/i.test(p.ref) && p.pads.some((x) => x.net === n));
-    if (g && d && s && NMOS.test(id) && !PMOS.test(id) && GND.test(base(d.net)) && !groundish(s.net) && !onCell(s.net)) {
+    // Two FETs with their sources joined and one gate drive are a back-to-back switch (an audio mute that shorts the
+    // signal to ground both ways): one drain on ground is how it is drawn.
+    const backToBack = (x: Pad, y: Pad) => b.parts.some((p) => p !== q && /^(Q|T|M)\d/i.test(p.ref) && p.pads.some((z) => z.net === x.net) && p.pads.some((z) => z.net === y.net));
+    if (g && d && s && NMOS.test(id) && !PMOS.test(id) && GND.test(base(d.net)) && !groundish(s.net) && !onCell(s.net) && !backToBack(s, g)) {
       out.push({ rule: 'wiring', severity: 'warn', title: `${q.ref} (${q.value}): drain on ${base(d.net)}, source on ${base(s.net)}`, detail: `${q.ref} is an N-channel MOSFET with its drain on ground and its source on ${base(s.net)}. As a low-side switch it is in backwards: its body diode (source to drain) conducts whenever ${base(s.net)} is above ground, so the load is always on, and the gate, driven against ground, does nothing. Source to ground, drain to the load. (In a reverse-polarity FET in the ground return, the source goes to the input's negative.)`, nets: [d.net, s.net], at: q.at });
     }
     if (g && d && s && PMOS.test(id) && ((railVolts(d.net) ?? 0) > 0 || rail(d.net)) && !((railVolts(s.net) ?? 0) > 0 || rail(s.net))) {
       const up = b.parts.find((r) => isR(r) && r.pads.some((x) => x.net === g.net) && r.pads.some((x) => x.net === d.net));
+      const drive = up ? null : lowDrive(g.net);
+      // A source that a jumper joins to a supply is where the current comes in.
+      const linked = b.parts.some((p) => /^(JP|SJ)\d/i.test(p.ref) && p.pads.some((x) => x.net === s.net) && p.pads.some((x) => live(x.net) && x.net !== s.net && x.net !== d.net && ((railVolts(x.net) ?? 0) > 0 || rail(x.net))));
+      // KiCad's generic Q_PMOS_GDS on a SOT-23: nearly every part in it has the source on pad 2, so with the supply there the board is right and the symbol is not.
+      const symbolOff = /^Q_PMOS/i.test(q.value) && /SOT-?23(?!-\d)/i.test(q.lib) && d.num === '2' && s.num === '3';
+      if (drive && !symbolOff && !linked && !backed(q, s.net) && feedsFrom(d.net, q) && !sourceLike(s.net, q)) out.push({ rule: 'wiring', severity: 'fail', title: `${q.ref} (${q.value}): source and drain swapped (source on ${base(s.net)}, drain on ${base(d.net)})`, detail: `${q.ref} is a P-channel MOSFET switching ${base(d.net)} from ${drive}, with its drain on the supply and its source on the load. This way round its body diode (drain to source) feeds ${base(s.net)} all the time, whatever the gate does, so it never switches off. A P-channel high-side switch has its source on the supply and its drain on the load: swap the two.`, nets: [d.net, s.net], at: q.at });
       if (up) out.push({ rule: 'wiring', severity: 'warn', title: `${q.ref} (${q.value}): source on ${base(s.net)}, drain on ${base(d.net)}`, detail: `${q.ref} is a P-channel MOSFET switching ${base(d.net)}, with its gate pulled up (${up.ref}) to the drain. A high-side switch has its source on the supply: this way round its body diode (drain to source) feeds ${base(s.net)} all the time, and the gate pull-up to the drain cannot turn it off. Swap source and drain.`, nets: [d.net, s.net], at: q.at });
     }
+    // An N-MOSFET between a supply and its load, its gate on a logic pin: as the source rises the gate has to stay
+    // above it, and a logic pin cannot go above its own supply.
+    if (g && d && s && NMOS.test(id) && !PMOS.test(id) && !groundish(s.net) && !groundish(d.net) && s.net !== g.net && !((railVolts(s.net) ?? 0) > 0 || rail(s.net))) {
+      const drv = logicPin(g.net);
+      const vd = railVolts(d.net) ?? 0;
+      // A source on a current shunt to ground (a 20 mΩ one, with two pads or four) is a low-side switch.
+      const shunt = b.parts.some((p) => /^R[A-Z_]*\d/i.test(p.ref) && (ohms(p.value) ?? 99) < 5 && p.pads.some((x) => x.net === s.net) && p.pads.some((x) => GND.test(base(x.net))));
+      // Its source reaches ground only through a resistor: the load's whole current has to pass it, and the gate loses what it drops.
+      const onS = b.parts.flatMap((p) => p.pads.filter((x) => x.net === s.net).map(() => p));
+      const rs = onS.length === 2 ? onS.find((p) => p !== q && /^R\d/.test(p.ref) && p.pads.some((x) => GND.test(base(x.net)))) : undefined;
+      const Rs = rs ? ohms(rs.value) : null;
+      if (drv && rs && Rs && Rs >= 100) {
+        out.push({ rule: 'wiring', severity: 'fail', title: `${q.ref} (${q.value}): its source reaches ground only through ${rs.ref} (${rs.value})`, detail: `${q.ref} switches ${base(d.net)} from ${drv}, but nothing joins its source to ground except ${rs.ref} (${rs.value}). Everything the load draws has to pass that resistor: at 3 V across it, that is ${(3 / Rs) * 1e3 >= 1 ? `${((3 / Rs) * 1e3).toFixed(0)} mA` : `${((3 / Rs) * 1e3).toFixed(1)} mA`}, and as the source rises the gate shuts the MOSFET again. ${rs.ref} was probably meant from the gate to ground, to hold it off at power-up: put the source straight on ground.`, nets: [d.net, s.net], at: q.at });
+        continue;
+      }
+      if (drv && !shunt && (vd > 0 || rail(d.net) || feedsFrom(d.net, q)) && !backed(q, s.net)) out.push({ rule: 'wiring', severity: 'fail', title: `${q.ref} (${q.value}): an N-channel high-side switch driven from ${drv}`, detail: `${q.ref} is an N-channel MOSFET with its drain on the supply, ${base(d.net)}, and its source on the load, ${base(s.net)}, and ${drv} drives its gate directly. It conducts only while its gate is a few volts above its source, and here the source rises with the load: it stops at the gate's voltage less the threshold, 1 to 3 V at best from a logic pin, and the MOSFET burns the rest as heat. Use a P-channel MOSFET (with a transistor to pull its gate down), a high-side gate driver with a bootstrap capacitor, or put this one in the ground side.`, nets: [d.net, s.net, g.net], at: q.at });
+    }
     const bb = pin(q, 'B'), e = pin(q, 'E'), c = pin(q, 'C');
-    if (bb && e && c && NPN.test(id) && !/PNP/i.test(id) && GND.test(base(c.net)) && !GND.test(base(e.net))) {
+    // A PNP high-side switch the wrong way round: collector on the supply, emitter on the load.
+    if (bb && e && c && /PNP|BC85[6-9]|BC860|BC80[78]|2N3906|MMBT3906|MMBT5401|S8550|2N2907|BC327|BC55[6-9]|PMBT3906/i.test(id) && !/NPN|DUAL/i.test(id) && !DIGITAL.test(id) && (railVolts(c.net) ?? 0) >= 0 && ((railVolts(c.net) ?? 0) > 0 || rail(c.net)) && !((railVolts(e.net) ?? 0) > 0 || rail(e.net)) && !GND.test(base(e.net)) && !/VEE|NEG|^-/i.test(base(c.net))
+      && feedsFrom(c.net, q) && !sourceLike(e.net, q, true) && !b.parts.some((p) => /^(C|Q|T)\d/i.test(p.ref) && p !== q && p.pads.some((x) => x.net === e.net && (/^C/i.test(p.ref) || pinNames(x)[0] === 'E')))) {
+      out.push({ rule: 'wiring', severity: 'warn', title: `${q.ref} (${q.value}): collector on ${base(c.net)}, emitter on ${base(e.net)}`, detail: `${q.ref} is a PNP transistor with its collector on the supply, ${base(c.net)}, and its emitter on ${base(e.net)}. As a high-side switch it is in backwards: the emitter goes to the supply and the collector to the load. Reversed it has a gain of a few at best, so the load barely turns on, and it breaks down at about 5 V between emitter and base.`, nets: [c.net, e.net], at: q.at });
+    }
+    if (bb && e && c && NPN.test(id) && !/PNP|BC55[6-9]/i.test(id) && GND.test(base(c.net)) && !GND.test(base(e.net))
+      // An audio mute switch is put in reversed on purpose: its on-voltage is lower that way.
+      && !/AUDIO|LINE|HP_|HEADPHONE|SPK|_(L|R)$/i.test(base(e.net))) {
       out.push({ rule: 'wiring', severity: 'warn', title: `${q.ref} (${q.value}): collector on ${base(c.net)}, emitter on ${base(e.net)}`, detail: `${q.ref} is an NPN transistor with its collector on ground and its emitter on ${base(e.net)}. As a low-side switch it is in backwards: the emitter goes to ground and the collector to the load. Reversed it has a gain of a few at best, so the load barely turns on, and the base-collector junction conducts from the base drive.`, nets: [c.net, e.net], at: q.at });
     }
     // The base straight on a supply, or on ground beside the emitter: the base-emitter diode across the supply, or a transistor that never turns on.
@@ -824,8 +1045,22 @@ function transistors(b: Board): Finding[] {
     }
     // The base straight on a microcontroller pin: nothing limits the base current, which loads the pin and can damage it.
     // With the emitter on ground, or on another pin of the same chip (the cross-coupled auto-reset pair on a USB-serial chip).
-    const drv = bb && e ? b.parts.find((p) => p !== q && chipLike(p) && p.pads.length >= 8 && p.pads.some((x) => x.net === bb.net)) : undefined;
-    if (bb && e && drv && !DIGITAL.test(id) && (GND.test(base(e.net)) || (live(e.net) && e.net !== bb.net && drv.pads.some((x) => x.net === e.net)))) {
+    // An HX711 regulates its analog supply through a PNP on its BASE pin. An NPN there answers the wrong way round.
+    const hx = bb ? b.parts.find((p) => /HX711/i.test(p.value) && p.pads.length >= 16 && p.pads.some((x) => x.num === '2' && x.net === bb.net)) : undefined;
+    if (hx && bb && NPN.test(id) && !/PNP|BC55[6-9]/i.test(id)) {
+      out.push({ rule: 'wiring', severity: 'fail', title: `${q.ref} (${q.value}): an NPN on ${hx.ref}'s BASE pin`, detail: `${hx.ref}'s BASE pin (pin 2) drives the transistor that makes its analog supply, AVDD, and the HX711's circuit is for a PNP: it pulls BASE lower to raise AVDD. ${q.ref} is an NPN, which lowers AVDD when BASE goes lower, so the loop runs to one end and AVDD does not regulate. Use a PNP such as an S8550 or MMBT4403, with its emitter on the supply (VSUP), its collector on AVDD and its base on BASE.`, nets: [bb.net], at: q.at });
+      continue;
+    }
+    // Base and collector joined: a diode that measures temperature (an LTC2983's or a MAX6642's sensor), fed a known current.
+    const diode = !!bb && q.pads.some((x) => x !== bb && x !== e && x.net === bb.net);
+    const drv = bb && e && !diode ? b.parts.find((p) => p !== q && chipLike(p) && p.pads.length >= 8 && p.pads.some((x) => x.net === bb.net)
+      // A pin made to drive a pass transistor's base (an ADBMS1818's DRIVE, a BQ79616's NPNB) limits its own current.
+      && !p.pads.some((x) => x.net === bb.net && pinNames(x).some((t) => /^(DRIVE|DRV|BASE|NPNB?)\d?$/.test(t)))
+      // Nor does a comparator's open collector give any current: it only pulls down, and the pull-up feeds the base.
+      && !OPEN_COLLECTOR.test(p.value)
+      // An op-amp with an input on the emitter holds the transistor's current by its feedback: the usual precision current source.
+      && !((SINGLE.test(p.value) || DUAL.test(p.value) || QUAD.test(p.value)) && live(e.net) && p.pads.some((x) => x.net === e.net))) : undefined;
+    if (bb && e && drv && !hx && !DIGITAL.test(id) && (GND.test(base(e.net)) || (live(e.net) && e.net !== bb.net && drv.pads.some((x) => x.net === e.net)))) {
       // A resistor from the base to ground or a supply is a pull, not a limit; one to a signal is a series resistor.
       const pull = (r: Part) => r.pads.some((x) => x.net !== bb.net && (GND.test(base(x.net)) || (railVolts(x.net) ?? 0) > 0 || rail(x.net)));
       const lim = b.parts.some((p) => p !== q && p.pads.some((x) => x.net === bb.net) && ((isR(p) && !pull(p)) || /^(D|LED|FB|L)\d/i.test(p.ref) || (/^(Q|T)\d/i.test(p.ref) && p.pads.some((x) => x.net === bb.net && !/^[EB]$/.test(pinNames(x)[0])))));
@@ -850,8 +1085,11 @@ function transistors(b: Board): Finding[] {
     const okPart = (p: Part) => (isR(p) || /^(D|ZD|DZ|C)\d/i.test(p.ref)) && p.pads.filter((x) => live(x.net)).length === 2 && outside(p).every((n) => GND.test(base(n)) || n === s.net);
     const okGate = GND.test(base(g.net)) || (onGate.some((p) => isR(p) && outside(p).some((n) => GND.test(base(n)))) && onGate.every(okPart));
     if (!okGate) continue;
-    const conn = (n: string) => b.parts.some((p) => p !== q && CONNECTOR(p) && !/^TP\d/i.test(p.ref) && p.pads.some((x) => x.net === n));
-    if (!conn(s.net) || conn(d.net)) continue;
+    const conn = (n: string) => b.parts.some((p) => p !== q && (CONNECTOR(p) || /^(BT|BAT)\d/i.test(p.ref)) && !/^TP\d/i.test(p.ref) && p.pads.some((x) => x.net === n));
+    // The input often comes through a fuse (or a ferrite) first: the drain on +12V_FUSED behind F1 from the input
+    // jack is on the input, even when the load side has connectors of its own (a fan, a sensor).
+    const viaFuse = (n: string) => b.parts.some((f) => f !== q && /^(F|FB|PTC|FUSE)\d/i.test(f.ref) && f.pads.filter((x) => live(x.net)).length === 2 && f.pads.some((x) => x.net === n) && f.pads.some((x) => x.net !== n && live(x.net) && conn(x.net)));
+    if (!conn(s.net) || conn(d.net) || viaFuse(d.net)) continue;
     out.push({ rule: 'wiring', severity: 'fail', title: `${q.ref} (${q.value}): reverse-polarity FET backwards`, detail: `${q.ref} is a P-channel MOSFET in the supply line with its gate held at ground: a reverse-polarity guard. Such a FET goes with its drain on the input and its source on the load, so its body diode (drain to source) lets the supply in until the FET turns on, and blocks a reversed one. Here the source is on ${base(s.net)}, the input connector, and the drain on ${base(d.net)}: the body diode points into the board, and a supply plugged in the wrong way round goes straight through it. Swap drain and source.`, nets: [s.net, d.net], at: s.at });
   }
   const flagged = new Set<string>();
@@ -892,7 +1130,8 @@ function transistors(b: Board): Finding[] {
     const byName = (re: RegExp) => d.pads.find((q) => re.test((q.fn ?? '').trim()));
     const a = byName(/^A$/i), k = byName(/^K$/i);
     if (a && k) return { a, k };
-    if (d.pads.length === 2 && /(^|:)D_|Diode_SMD|Diode_THT/i.test(d.lib ?? '') && !d.pads.some((q) => /^[AK]\d?$/i.test((q.fn ?? '').trim()))) return { k: d.pads.find((q) => q.num === '1'), a: d.pads.find((q) => q.num === '2') };
+    // KiCad's own diode footprints only: a project's copy (custom:D_SOD323) may put its band at pad 2.
+    if (d.pads.length === 2 && /^Diodes?_(SMD|THT):|^D_[^:]*$/i.test(d.lib ?? '') && !d.pads.some((q) => /^[AK]\d?$/i.test((q.fn ?? '').trim()))) return { k: d.pads.find((q) => q.num === '1'), a: d.pads.find((q) => q.num === '2') };
     return {};
   };
   const sinks = (n: string) => b.parts.filter((q) => /^(Q|T)\d/i.test(q.ref) && q.pads.some((x) => x.net === n && (/^(D|C)$/.test(pinNames(x)[0] ?? '') || (q.pads.length === 3 && x.num === '3' && !/^[GSBE]$/.test(pinNames(x)[0] ?? '')))) && q.pads.some((x) => GND.test(base(x.net))));
@@ -932,7 +1171,8 @@ function unwired(b: Board): Finding[] {
   // A chip's ground pin on a net that reaches only capacitors: the ground symbol was left off, so the chip and
   // its capacitors float together on a net of their own.
   if (b.parts.some((p) => p.pads.some((q) => live(q.net) && GND.test(base(q.net))))) {
-    for (const p of b.parts.filter((x) => /^(U|IC|VR|PS)\d/.test(x.ref) && !CONNECTOR(x))) {
+    // The MSGEQ7's GND (pin 6) is its internal reference and only takes a capacitor; its ground is VSS.
+    for (const p of b.parts.filter((x) => /^(U|IC|VR|PS)\d/.test(x.ref) && !CONNECTOR(x) && !/MSGEQ7/i.test(x.value))) {
       for (const q of p.pads.filter((x) => live(x.net) && /^(GND|VSS|AGND|DGND|PGND)$/.test(pinNames(x)[0] ?? '') && (/^NET-\(/i.test(base(x.net)) || (!GND.test(base(x.net)) && !/GND|VSS|^0V|COM|RTN|RETURN|NEG|-/i.test(base(x.net)))))) {
         const others = b.parts.filter((o) => o !== p && o.pads.some((x) => x.net === q.net));
         if (p.pads.some((x) => x !== q && x.net === q.net && !/^(GND|VSS|AGND|DGND|PGND|EP|PAD)$/.test(pinNames(x)[0] ?? ''))) continue;
@@ -949,6 +1189,8 @@ function unwired(b: Board): Finding[] {
         const others = b.parts.filter((o) => o !== j && o.pads.some((x) => x.net === q.net));
         if (!others.length || !others.every((o) => /^(R|C)\d/.test(o.ref) && o.pads.filter((x) => live(x.net)).length === 2)) continue;
         if (j.pads.some((x) => x !== q && x.net === q.net)) continue;
+        // Joined to ground through a resistor.
+        if (others.some((o) => /^R\d/.test(o.ref) && o.pads.some((x) => GND.test(base(x.net))))) continue;
         out.push({ rule: 'wiring', severity: 'fail', title: `${j.ref} (${j.value}): ground pin not connected to ground`, detail: `${j.ref}'s ${pinNames(q)[0]} pin (pad ${q.num}) is on ${base(q.net)}, a net that reaches only ${others.map((o) => o.ref).join(', ')}: it never meets the board's ground. Put a ground symbol on that pin in the schematic.`, nets: [q.net], at: q.at });
         break;
       }
@@ -1007,8 +1249,11 @@ function ps2(b: Board): Finding[] {
 }
 
 export function wiring(b: Board): Finding[] {
-  const pins = [...usbData(b), ...uartCrossings(b), ...busCrossings(b), ...canCrossings(b), ...miiCrossings(b), ...fixedPins(b)];
+  const pins = each(b, [usbData, uartCrossings, busCrossings, canCrossings, miiCrossings, fixedPins]);
   // A crossing by net name already told pin to pin is not told twice.
-  const told = new Set(pins.flatMap((f) => f.title.match(/[A-Z]+\d+/g) ?? []));
-  return [...pins, ...nameCrossings(b).filter((f) => !told.has(f.title.split(' ')[0])), ...polarity(b), ...ledPolarity(b), ...vbusBackfeed(b), ...usbOpen(b), ...usbShield(b), ...heldOff(b), ...shorts(b), ...transistors(b), ...pinouts(b), ...libPinouts(b), ...headers(b), ...mirrored(b), ...ps2(b), ...unwired(b), ...unpowered(b), ...devVin(b), ...splitGrounds(b)];
+  // Per part and bus: an SWD swap told on U9 still leaves its USB D+ and D- swap to be told.
+  const bus = (t: string) => /SWD|SWCLK|TCK|TMS/.test(t) ? 'swd' : /SDA|SCL/.test(t) ? 'i2c' : /D[+\-−]|USB|\bD[PMN]\b/.test(t) ? 'usb' : /MOSI|MISO|COPI|CIPO|SDO|SDI|SCK/.test(t) ? 'spi' : /CAN/.test(t) ? 'can' : /TX|RX/.test(t) ? 'uart' : '*';
+  const told = new Set(pins.flatMap((f) => (f.title.match(/[A-Z]+\d+/g) ?? []).map((r) => `${r}|${bus(f.title)}`)));
+  const already = (f: Finding) => { const r = f.title.split(' ')[0]; return told.has(`${r}|*`) || told.has(`${r}|${bus(f.title)}`); };
+  return [...pins, ...each(b, [nameCrossings]).filter((f) => !already(f)), ...each(b, [polarity, ledPolarity, vbusBackfeed, usbOpen, usbShield, heldOff, shorts, transistors, pinouts, libPinouts, headers, mirrored, ps2, unwired, unpowered, devVin, splitGrounds, stuck, switches, ledChain, twins, headroom])];
 }

@@ -13,7 +13,8 @@ type Pad = Part['pads'][number];
 const live = (n?: string) => !!n && !/^unconnected-/i.test(n);
 const gnd = (n: string) => GND.test(base(n)) || /(^|[-_ ])(GND|VSS)$/i.test(base(n)) || /^(P|A|D|S|C)?(GND|VSS)\d*(_?[A-Z0-9]+)?$/i.test(base(n)) && !/SENSE|EN$|DET|SW$/i.test(base(n));
 // A signal named for the level it runs at (I2C_SDA_3V3, TX_5V) carries a voltage in its name but is not a supply.
-const signalNamed = (n: string) => /(^|[_ ])(I2C\d*|SDA|SCL|SCK|SCLK|TXD?|RXD?|N?CS|CLK|MOSI|MISO|DATA?|INT|IRQ|N?RST|RESET|GPIO\d*|IO\d+|PWM|ADC|UART\d*|SPI\d*|SWDIO|SWCLK|TMS|TCK|TDO|TDI)\d*([_ ]|$)/i.test(base(n));
+const signalNamed = (n: string) => /(^|[_ ])(I2C\d*|SDA|SCL|SCK|SCLK|TXD?|RXD?|N?CS|CLK|MOSI|MISO|DATA?|INT|IRQ|N?RST|RESET|GPIO\d*|IO\d+|PWM|ADC|UART\d*|SPI\d*|SWDIO|SWCLK|TMS|TCK|TDO|TDI)\d*([_ ]|$)/i.test(base(n))
+  || (/(^|[_ ])USB\d*[_ ]/i.test(base(n)) && /(^|[_ ])(P|N|M|DP|DM|DN|D[+-])([_ ]|$)/i.test(base(n)) && !/VBUS|VCC|VDD|VIN|\d+V\d*/i.test(base(n)));
 const supply = (n: string) => !gnd(n) && !signalNamed(n) && ((railVolts(n) ?? 0) > 0 || rail(n) || /VBUS|VBAT|V_?IN|VSYS|VCC|VDD|VREF|VTREF|PWR|POWER|^\+|^RAW$|^USB$|BATT?(_?P(OS)?)?$|\d+V\d*|V\d+/i.test(base(n)));
 
 // A net's job, from its name. The debug names are folded into one per pin: SWDIO and TMS share a pin, as do SWCLK
@@ -33,7 +34,12 @@ function job(b: Board, net: string): string {
   if (DP.test(nm)) return 'DP';
   if (DM.test(nm)) return 'DM';
   const toks = nm.split(/[_\-/.~ ]+/).filter(Boolean);
-  for (const [j, re] of TOK) if (toks.some((t) => re.test(t))) return j;
+  // SWD_NRST is the reset line of the SWD port, not its data line: the port's name is read last.
+  const own = toks.length > 1 ? toks.filter((t) => t !== 'SWD' && t !== 'JTAG') : toks;
+  // SWD_CLK, SWD_DIO, SWD_O: the port's name first, then the line's.
+  const of = toks[toks.indexOf('SWD') + 1];
+  if (toks.includes('SWD') && of) { const j = /^(CLK|CK|C)$/.test(of) ? 'TCK' : /^(DIO|IO|DATA?|D)$/.test(of) ? 'TMS' : /^(O|TRC|TRACE)$/.test(of) ? 'TDO' : ''; if (j) return j; }
+  for (const ts of [own, toks]) for (const [j, re] of TOK) if (ts.some((t) => re.test(t))) return j;
   if (supply(net)) return 'P';
   // An unnamed line pulled up by a resistor to a supply: an I2C line (which of the two is unknown).
   const pulled = b.parts.filter((r) => /^R\d/.test(r.ref) && r.pads.length === 2 && r.pads.some((q) => q.net === net) && r.pads.some((q) => q.net !== net && live(q.net) && supply(q.net!)));
@@ -53,7 +59,9 @@ function conn(b: Board, p: Part): Conn | null {
   const area = (q?: Pad) => (q ? (q.w || 0) * (q.h || 0) : 0), a1 = area(at(1));
   while (n > 3 && a1 > 0 && area(at(n)) > 1.8 * a1 && (!live(at(n)!.net) || gnd(at(n)!.net!))) n--;
   if (num.some((q) => +q.num > n && live(q.net) && !gnd(q.net!))) return null;
-  const a = at(1)!, c = at(2)!, d = at(3)!;
+  // Numbers alone can still leave a gap here (the tabs came off the count above).
+  const a = at(1), c = at(2), d = at(3);
+  if (!a || !c || !d) return null;
   const pitch = Math.hypot(a.at.x - c.at.x, a.at.y - c.at.y);
   const u = [c.at.x - a.at.x, c.at.y - a.at.y], v = [d.at.x - a.at.x, d.at.y - a.at.y];
   const cos = Math.abs(u[0] * v[0] + u[1] * v[1]) / (Math.hypot(u[0], u[1]) * Math.hypot(v[0], v[1]) || 1);
@@ -76,12 +84,15 @@ function misplaced(c: Conn, s: Std): string[] {
   }
   return bad;
 }
+
 /** The same connector numbered from its other end. */
 const flipped = (c: Conn): Conn => ({ ...c, at: (k) => c.at(c.n + 1 - k), jobs: new Map([...c.jobs].map(([k, j]) => [c.n + 1 - k, j])) });
+/** A programming header in a layout of its own, not a Cortex one drawn wrong: JTAG data in on pin 1 and no supply or signal in a Cortex place. */
+const foreign = (c: Conn) => c.jobs.get(1) === 'TDI' && ![...c.jobs].some(([k, j]) => (j !== 'G' && CORTEX10.pins[j]?.includes(k)) || (j === 'P' && k === 1));
 /** Misplaced pads, said as one line when the whole order is simply reversed. */
 function wrong(c: Conn, s: Std): string[] {
   const bad = misplaced(c, s);
-  if (bad.length > 1 && c.rows === 1 && !misplaced(flipped(c), s).length) return [`the order is reversed (pin 1 carries ${base(c.at(1)?.net ?? '')}, pin ${c.n} ${base(c.at(c.n)?.net ?? '')})`];
+  if (bad.length > 1 && !misplaced(flipped(c), s).length) return [`the order is reversed (pin 1 carries ${base(c.at(1)?.net ?? '')}, pin ${c.n} ${base(c.at(c.n)?.net ?? '')})`];
   return bad;
 }
 const count = (c: Conn, j: string) => [...c.jobs.values()].filter((x) => x === j).length;
@@ -94,9 +105,12 @@ const CORTEX10: Std = { name: 'Arm Cortex 10-pin debug', order: '1 VTref, 2 SWDI
 const ARM20: Std = { name: 'Arm 20-pin JTAG', order: '1 VTref, 3 nTRST, 5 TDI, 7 TMS/SWDIO, 9 TCK/SWCLK, 11 RTCK, 13 TDO/SWO, 15 nRESET, even pins 4 to 20 GND', pins: { P: [1, 2], TRST: [3], TDI: [5], TMS: [7], TCK: [9], RTCK: [11], TDO: [13], RST: [15], G: [4, 6, 8, 10, 12, 14, 16, 18, 20] } };
 const CORTEX20: Std = { name: 'Arm Cortex 20-pin debug', order: '1 VTref, 2 SWDIO/TMS, 4 SWCLK/TCK, 6 SWO/TDO, 8 TDI, 10 nRESET', pins: { TMS: [2], TCK: [4], TDO: [6], TDI: [8], RST: [10] } };
 const TC2030SWD: Std = { name: 'Tag-Connect TC2030 SWD', order: '1 VCC, 2 SWDIO, 3 nRESET, 4 SWCLK, 5 GND, 6 SWO', pins: { P: [1], TMS: [2], RST: [3], TCK: [4], G: [5], TDO: [6] } };
+/** ST's own SWD order, the first six pins of its boards' debug connector: some makers wire their Tag-Connect lead to it. */
+const TC2030ST: Std = { name: "ST's SWD", order: '1 VDD, 2 SWCLK, 3 GND, 4 SWDIO, 5 NRST, 6 SWO', pins: { P: [1], TCK: [2], G: [3], TMS: [4], RST: [5], TDO: [6] } };
 const ISP6: Std = { name: 'AVR 6-pin ISP', order: '1 MISO, 2 VCC, 3 SCK, 4 MOSI, 5 RESET, 6 GND', pins: { MISO: [1], P: [2], SCK: [3], MOSI: [4], RST: [5], G: [6] } };
 const ISP10: Std = { name: 'AVR 10-pin ISP', order: '1 MOSI, 2 VCC, 5 RESET, 7 SCK, 9 MISO, 4/6/8/10 GND', pins: { MOSI: [1], P: [2], G: [3, 4, 6, 8, 10], RST: [5], SCK: [7], MISO: [9] } };
-const FTDI: Std = { name: 'FTDI 6-pin serial', order: '1 GND, 2 CTS, 3 VCC, 4 TXD, 5 RXD, 6 DTR/RTS', pins: { G: [1], CTS: [2], P: [3], DTR: [6], RTS: [6] } };
+// CTS tied to ground (always clear to send) is common.
+const FTDI: Std = { name: 'FTDI 6-pin serial', order: '1 GND, 2 CTS, 3 VCC, 4 TXD, 5 RXD, 6 DTR/RTS', pins: { G: [1, 2], CTS: [2], P: [3], DTR: [6], RTS: [6] } };
 
 function fail(c: Conn, s: Std, bad: string[], severity: 'fail' | 'warn' = 'fail', why = ''): Finding {
   const { p } = c;
@@ -154,6 +168,7 @@ function mikroBus(c: Conn, id: string): Finding | null {
 
 export function headers(b: Board): Finding[] {
   const out: Finding[] = [];
+  const avr = b.parts.some((p) => /ATMEGA|ATTINY|AT90|ATXMEGA|AT89S|(^|[^A-Z])AVR/i.test(`${p.value} ${p.lib ?? ''}`));
   for (const p of b.parts) {
     if (!/^(J|P|CN|X|CON|H|JP)\d|^J_/i.test(p.ref)) continue;
     const c = conn(b, p);
@@ -186,18 +201,28 @@ export function headers(b: Board): Finding[] {
     // The Raspberry Pi debug probe's lead is a keyed JST-SH plug; on a bare 1 mm pin strip the order is only a likely intent.
     if (c.n === 3 && c.rows === 1 && sh && count(c, 'G') === 1 && count(c, 'TMS') === 1 && count(c, 'TCK') === 1) one(PIDEBUG, true, /JST|SM03B|BM03B|SRSS/i.test(id) ? 'fail' : 'warn');
     const dbg = ['TMS', 'TCK', 'TDO', 'TDI', 'RST', 'TRST'].filter((j) => jobs.includes(j)).length;
-    const isp = has(c, 'MOSI', 'MISO', 'SCK', 'RST');
+    // An AVR ISP header programs an AVR: on a board with none (an ADAU1452 DSP's SPI and I2C header) the lines are SPI.
+    const isp = has(c, 'MOSI', 'MISO', 'SCK', 'RST') && (avr || /ISP|AVR/i.test(id));
     const vendor = /flash.?pro|microsemi|altera|blaster|lattice|xilinx|avr|pic(kit)?\b|msp430|spy.?bi|esp.?prog|tc2050|tag.?connect/i.test(id);
     if (/TC2030/i.test(id) && c.n === 6) {
-      if (has(c, 'TMS', 'TCK')) one(TC2030SWD);
+      // With TDI on it, the six pins carry JTAG in an order of the maker's own.
+      if (has(c, 'TDI')) continue;
+      if (has(c, 'TMS', 'TCK')) one(TC2030SWD, misplaced(c, TC2030ST).length > 0);
       else if (isp) one(ISP6);
-    } else if (c.n === 6 && c.rows === 2 && isp) one(ISP6);
+    } else if (c.n === 6 && c.rows === 2 && isp) {
+      // Numbered from the other end: the plug has no key on a bare 2 × 3 header, and fits turned round.
+      if (misplaced(c, ISP6).length > 1 && !misplaced(flipped(c), ISP6).length) out.push({ ...fail(c, ISP6, [`turned round (pin 1 carries ${base(c.at(1)?.net ?? '')}, pin 6 ${base(c.at(6)?.net ?? '')})`], 'warn'), detail: `${c.p.ref} carries an AVR 6-pin ISP in its usual order (${ISP6.order}), but numbered from the other end: its pin 1 is where the plug's pin 6 goes. A programmer's lead plugged in by the pin 1 mark puts its supply on RESET and its ground on MISO. Turned round it works: move the pin 1 mark to pin 6, or turn the footprint by 180°.` });
+      else one(ISP6);
+    }
     else if (c.n === 10 && c.rows === 2 && isp) one(ISP10);
     // 10-pin debug headers at 2.54 mm come in many layouts (Arm/ESP-Prog, AVR, Altera, Lattice...); at 1.27 mm the Arm Cortex one is the standard, unless the part names another vendor's.
-    else if (c.n === 10 && c.rows === 2 && dbg >= 2 && (jobs.includes('TMS') || jobs.includes('TCK')) && (near(c.pitch, 1.27) || /cortex/i.test(id)) && !vendor) one(CORTEX10);
-    else if (c.n === 20 && c.rows === 2 && dbg >= 3 && !vendor) one(near(c.pitch, 1.27) ? CORTEX20 : ARM20);
+    else if (c.n === 10 && c.rows === 2 && dbg >= 2 && (jobs.includes('TMS') || jobs.includes('TCK')) && (near(c.pitch, 1.27) || /cortex/i.test(id)) && !vendor && !foreign(c)) one(CORTEX10);
+    // A 2 × 10 board-to-board header that also carries a few JTAG lines (beside encoders, LEDs, MIDI) is no debug connector.
+    else if (c.n === 20 && c.rows === 2 && dbg >= 3 && !vendor && !/CTI/i.test(c.p.value) && Array.from({ length: c.n }, (_, i) => c.at(i + 1)).filter((q, i) => q && live(q.net) && !gnd(q.net!) && !/^(P|TMS|TCK|TDO|TDI|TRST|RTCK|RST)$/.test(c.jobs.get(i + 1) ?? '')).length <= 3) one(near(c.pitch, 1.27) ? CORTEX20 : ARM20);
     // The FTDI header is an unkeyed pin strip: the cable fits either way round, so a header numbered from the other end is fine.
-    if (c.n === 6 && c.rows === 1 && near(c.pitch, 2.54) && (has(c, 'CTS', 'DTR') || has(c, 'CTS', 'RTS') || /FTDI/i.test(id) && has(c, 'G', 'P'))) {
+    if (c.n === 6 && c.rows === 1 && near(c.pitch, 2.54) && (has(c, 'CTS', 'DTR') || has(c, 'CTS', 'RTS') || /FTDI/i.test(id) && has(c, 'G', 'P'))
+      // The FTDI cable has its ground at one end. A serial header with it inside follows another adapter's order.
+      && (/FTDI/i.test(id) || c.jobs.get(1) === 'G' || c.jobs.get(6) === 'G' || !has(c, 'G'))) {
       if (misplaced(flipped(c), FTDI).length) one(FTDI);
     }
     const pi = piHeader(c);

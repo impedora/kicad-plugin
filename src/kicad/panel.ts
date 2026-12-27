@@ -1,7 +1,7 @@
 // Board check inside KiCad: the results panel the KiCad plugin shows in its own window
-// (kicad-plugin/plugins/panel.py). The plugin writes one page holding this script, the board and its
-// project file; the checks run here, in KiCad's web view, with nothing sent anywhere. Picking a finding
-// asks the plugin to highlight its nets and bring them into view in the PCB editor.
+// (plugins/panel.py). The plugin makes one page holding this script, the board and its project file; the
+// checks run here, in KiCad's web view or a browser's, with nothing sent anywhere. Picking a finding asks
+// the plugin to highlight its nets and bring them into view in the PCB editor.
 import { loadBoard, runChecks, type Summary } from '../boardcheck/run';
 import { RULES, RULE_NAME, WORD } from '../boardcheck/ruleNames';
 import type { Finding, Severity } from '../boardcheck/rules';
@@ -9,7 +9,7 @@ import { applyIgnores, parseIgnores, parseStackup, type IgnoreEntry } from '../b
 import { wrongUrl } from '../boardcheck/feedback';
 
 declare const __VERSION__: string;
-interface Data { name: string; pcb: string; pro: string | null; zoom: boolean; ignores?: string | null; canSave?: boolean; stackup?: string; sch?: { name: string; text: string }[] | null }
+interface Data { name: string; pcb: string; pro: string | null; zoom: boolean; ignores?: string | null; canSave?: boolean; stackup?: string; sch?: { name: string; text: string }[] | null; /** The plugin's own version, where it is not the one this was built with. */ version?: string; /** The plugin selects what a finding is about, and zooms to it. */ selects?: boolean }
 type Msg = { do: 'show'; nets: string[]; refs: string[]; parts: boolean; at?: { x: number; y: number }; layer?: string } | { do: 'again' } | { do: 'full' } | { do: 'link'; url: string } | { do: 'clear' } | { do: 'copy'; text: string } | { do: 'ignore'; key: string; title: string } | { do: 'unignore'; key: string } | { do: 'stackup'; name: string };
 
 /** To the plugin: wx's script message handler where the web view has one, else a navigation the plugin stops. */
@@ -50,7 +50,7 @@ let entries: IgnoreEntry[] = [];
 /** What the verdict counts: everything not accepted as ignored. */
 const active = () => findings.filter((f) => f.ignored === undefined);
 /** Rules about parts (a capacitor, a crystal, a resistor): their findings light up the parts they name, not every pad of a supply. */
-const PART_RULES = new Set(['usbc', 'clocks', 'antenna', 'power', 'strapping', 'basics', 'mcu', 'decoupling', 'esd', 'thermal', 'pdn', 'ratings', 'wiring']);
+const PART_RULES = new Set(['usbc', 'clocks', 'antenna', 'power', 'strapping', 'basics', 'mcu', 'decoupling', 'esd', 'thermal', 'pdn', 'ratings', 'wiring', 'partno']);
 /** The board's parts that a finding names, in the order it names them (the part the finding is about first). */
 function named(f: Finding): string[] {
   const out: string[] = [];
@@ -92,7 +92,7 @@ function passed(): string {
 function render() {
   const board = summary ? `${plural(summary.nets, 'net', 'nets')}, ${summary.copper.length} copper layers, ${plural(summary.parts, 'part', 'parts')}${summary.netclasses ? `, ${plural(summary.netclasses, 'netclass target', 'netclass targets')}` : ''}` : '';
   const warn = summary?.warnings.length ? `<ul class="warnings">${summary.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : '';
-  const hint = active().some((f) => f.severity !== 'pass') ? `<p class="hint">Pick a finding to highlight it in the PCB editor${data.zoom ? ' (and scroll to it when it is off screen)' : ''}. Esc clears it.</p>` : '';
+  const hint = active().some((f) => f.severity !== 'pass') ? `<p class="hint">Pick a finding to ${data.selects ? 'select it in the PCB editor and zoom to it' : `highlight it in the PCB editor${data.zoom ? ' (and scroll to it when it is off screen)' : ''}`}. Esc clears it.</p>` : '';
   const groups = GROUPS.filter((g) => filter === 'all' || filter === g.sev).map((g) => {
     const list = findings.map((f, i) => [f, i] as const).filter(([f]) => f.severity === g.sev && f.ignored === undefined);
     return list.length ? `<h2>${g.name}</h2><ul class="finds">${list.map(([f, i]) => item(f, i)).join('')}</ul>` : '';
@@ -106,7 +106,7 @@ function render() {
     </header>
     ${head()}
     <main class="list">${warn}${hint}${groups}${ignoredList}${passed()}
-      <p class="foot">Estimates from the board file and Impedora's models, not a sign-off. Refill zones (B) before checking, so the planes are in the board. <a href="https://impedora.com/board-check/" data-link>impedora.com</a> · plugin ${__VERSION__}</p>
+      <p class="foot">Estimates from the board file and Impedora's models, not a sign-off. Refill zones (B) before checking, so the planes are in the board. <a href="https://impedora.com/board-check/" data-link>impedora.com</a> · plugin ${data.version ?? __VERSION__}</p>
     </main>`;
 }
 
@@ -173,7 +173,7 @@ if (!inWorker) root.addEventListener('click', (e) => {
     return render();
   }
   const wr = t.closest<HTMLElement>('[data-wrong]');
-  if (wr) return post({ do: 'link', url: wrongUrl(findings[Number(wr.dataset.wrong)], `the KiCad plugin ${__VERSION__}`) });
+  if (wr) return post({ do: 'link', url: wrongUrl(findings[Number(wr.dataset.wrong)], `the KiCad plugin ${data.version ?? __VERSION__}`) });
   const a = t.closest<HTMLAnchorElement>('a[data-link]');
   if (a) { e.preventDefault(); post({ do: 'link', url: a.href }); }
 });
@@ -191,7 +191,6 @@ if (!inWorker) document.addEventListener('keydown', (e) => {
 });
 
 function show(r: Result) {
-  entries = parseIgnores(data.ignores);
   findings = applyIgnores(r.findings, entries); summary = r.summary; refs = new Set(r.refs); ms = r.ms;
   render();
 }
@@ -208,6 +207,8 @@ function check() {
     return;
   }
   data.stackup = data.stackup ?? parseStackup(data.ignores);
+  // Kept here from now on: another stackup solves again, with what was ignored or restored since.
+  entries = parseIgnores(data.ignores);
   solve();
 }
 

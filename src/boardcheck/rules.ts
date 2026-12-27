@@ -3,6 +3,10 @@
  * returns findings. The numbers come from the trace and via models in physics/: Impedora's field solver on
  * impedora.com, and published closed-form models (kicad/openPhysics.ts) in the open-source KiCad plugin.
  */
+import { copperOpen } from './opens';
+import { backwards } from './backwards';
+import { nanoAnalogOnly } from './nanopins';
+import { supplyOnSignal } from './supplypins';
 import { traceWidths } from './widths';
 import type { Board, Pad, Part, Pt, Track, Via } from './board';
 import { polyArea, polyBox, inPolyFast, inPoly } from './board';
@@ -11,13 +15,34 @@ import { base, type Role } from './intent';
 
 /** USB 2.0 at full speed (12 Mb/s), set by intent.ts from the chip on the pair, with no netclass asking for an impedance. */
 const fullSpeed = (r: Role) => r.kind === 'usb2' && r.rate < 100e6 && !r.netclass;
+/** Names that do say a pair is a link, though not which one: DVI_0±, D1_PHY_TX_P/N, UP_HUB_RX_P/N, D_DN1±. */
+const LINK_NAME = /(^|[/_ ])(TXC?|RXC?|RXD?|TXD?|TPOUT|TPIN|TP[TR]X?|[TR]D|CLK[A-Z]?|CK|DVI|TMDS|HDMI|LVDS|DP|PHY|USB\d*|HUB|CAM|CSI|DSI|HSIO|PCIE|SATA|SERDES|ETH|MDI|LANE|D_DN|D_UP|D|DATA|SS|HS)\d*([/_ ±+-]|[PN]\b|$)/i;
+/** A pair by its two names alone (AMP_IN±, CELL_A±, S±): nothing says it is a fast link, so how it is routed is a note, not a mistake. */
+const guessed = (f: { name: string; role: Role }) => f.role.kind === 'pair' && !f.role.netclass && !LINK_NAME.test(f.name);
 const FS_NOTE = ' This USB runs at full speed (12 Mb/s, all its chip supports), where edges take 4 ns or more: impedance and matching start to matter only on runs of tens of centimetres.';
 import { traceStackIn, type Layer } from '../state/stack';
 import { pairOdd, pairOddCoarse, solveTraceStack, traceGeometry, widthForTarget, type PairOdd, type TraceStack } from '../physics/traceModel';
 import { lineAt } from '../physics/traceLoss';
 import { solveTraceModeCoarse } from '../physics/fieldSolver2d';
 import { checkVia } from './viacheck';
-import { capRatings } from './ratings';
+import { capRatings, railVolts } from './ratings';
+import { feeds, vcaps } from './feeds';
+import { opamps } from './opamps';
+import { ownCaps, sameAddress, deadPullups, openEnds } from './companions';
+import { autoReset } from './autoreset';
+import { partNumbers } from './partname';
+import { orderedAs } from './orderedas';
+import { silent } from './silent';
+import { crossed } from './crossed';
+import { radio } from './radio';
+import { families } from './families';
+import { levels } from './levels';
+import { sharedLines } from './shared';
+import { pinOrder, unlessReordered } from './pinorder';
+import { weighDoubt } from './doubt';
+import { packages } from './packages';
+import { connectorEdges } from './edges';
+import { modules } from './modules';
 import { feedbackDividers } from './divider';
 import { mainsSpacing } from './mains';
 import { traceCurrent } from './current';
@@ -25,8 +50,11 @@ import { wiring } from './wiring';
 import { values } from './values';
 import { fabLimits } from './dfm';
 import { protection } from './protect';
+import { guard } from './guard';
 import { ioLevels } from './io';
-import { usbC, crystals, antennas, regulators, mcuPins, programming, strapping, basics } from './design';
+import { gateLimit, overLimit } from './limits';
+import { usbC, crystals, antennas, regulators, mcuPins, programming, strapping, basics, LDO, farads, ohms, pinNames, isCap, returns } from './design';
+import { converterBoard, opampSupplies, strip } from './pinouts';
 
 export type Severity = 'fail' | 'warn' | 'pass' | 'info';
 export interface Finding {
@@ -37,7 +65,7 @@ export interface Finding {
   ignored?: string;
 }
 
-const GROUNDISH = /^(GND|AGND|DGND|PGND|SGND|CGND|GNDA|GNDD|GNDREF|GNDPWR|GND_?ISO|VSS|VSSA|VSSQ|GROUND|EARTH|0V)$/i;
+const GROUNDISH = /^(GND|AGND|DGND|PGND|SGND|CGND|GNDA|GNDD|GNDREF|GNDPWR|GND_?ISO|VSS|VSSA|VSSQ|GROUND|EARTH|0V|\w*[A-Z]_0V)$/i;
 
 /**
  * The stackup as calculator layers, with a copper layer marked as a plane when one net's pour covers
@@ -252,14 +280,15 @@ export function pairImpedance(b: Board, intent: Intent, tol = 0.1): Finding[] {
     const shown = sections.filter((x, k) => x.length >= 2 && (x.length >= 5 || sections.findIndex((y) => y.layer === x.layer) === k));
     for (const s of shown) {
       const { id, stack, mask } = sectionStack(b, layers, s);
-      if (!stack) { out.push({ rule: 'impedance', severity: fullSpeed(pair.role) ? 'info' : 'warn', title: `${pair.name} on ${s.layer}: no reference plane`, detail: `No copper pour covers most of the board next to ${s.layer}, so the pair has no plane to be referenced to and its impedance is not controlled.${fullSpeed(pair.role) ? FS_NOTE : ''}`, nets: [pair.p, pair.n], layer: s.layer }); continue; }
+      if (!stack) { out.push({ rule: 'impedance', severity: fullSpeed(pair.role) || guessed(pair) ? 'info' : 'warn', title: `${pair.name} on ${s.layer}: no reference plane`, detail: `No copper pour covers most of the board next to ${s.layer}, so the pair has no plane to be referenced to and its impedance is not controlled.${fullSpeed(pair.role) ? FS_NOTE : ''}`, nets: [pair.p, pair.n], layer: s.layer }); continue; }
       // A stretch that can only be a note (too short to matter, under a BGA, or on an assumed stackup) is
       // solved on the coarse grid: within about 0.4%, an eighth of the work.
       const shortL = shortFor(pair.role.rate);
       const underBga = s.pts.filter((q) => fields.some((r) => q.x > r.x0 && q.x < r.x1 && q.y > r.y0 && q.y < r.y1)).length * 2 > s.pts.length;
       // The pair's whole run at this width counts, over every layer: a pair drawn too thin all the way, split
       // into short stretches by its layer changes, reflects over its total length, not one stretch's.
-      const runL = sections.filter((x) => Math.abs(x.w - s.w) <= 0.05 * s.w).reduce((a, x) => a + x.length, 0);
+      // The same gap too: a stretch squeezed closer than the rest (64 Ω where the pair runs 71 Ω) reflects over its own length.
+      const runL = sections.filter((x) => Math.abs(x.w - s.w) <= 0.05 * s.w && Math.abs(x.gap - s.gap) <= Math.max(0.02, 0.1 * s.gap)).reduce((a, x) => a + x.length, 0);
       const noteOnly = b.stackupFrom === 'assumed' || runL < shortL || underBga;
       const zo = solvePairSection(stack, mask, s.w, s.gap, layers[id].t, noteOnly, b.etch);
       const z = zo.z;
@@ -289,7 +318,8 @@ export function pairImpedance(b: Board, intent: Intent, tol = 0.1): Finding[] {
       // a seventh as long as a mild one does.
       const gamma = Math.abs(zJudge - pair.role.z) / (zJudge + pair.role.z);
       const tooShort = runL < shortL * Math.min(1, 0.1 / Math.max(gamma, 1e-6));
-      const severity: Severity = raw === 'pass' ? raw : fullSpeed(pair.role) || b.stackupFrom === 'assumed' || tooShort || underBga ? 'info' : !pair.role.netclass && raw === 'fail' && !offAll ? 'warn' : raw;
+      // Nor is a pair known only by its two names (Out_L_+ and Out_L_-) sure to be a fast link: an audio output has no impedance.
+      const severity: Severity = raw === 'pass' ? raw : guessed(pair) || fullSpeed(pair.role) || b.stackupFrom === 'assumed' || tooShort || underBga ? 'info' : !pair.role.netclass && raw === 'fail' && !offAll ? 'warn' : raw;
       const caveat = (underBga && raw !== 'pass' ? ' It runs under a BGA, where pairs neck down to pass between the balls: fine if it widens back to the target once clear of the field.' : '') + (b.stackupFrom === 'file' || b.stackupFrom === 'fab' ? '' : b.stackupFrom === 'assumed' ? roughNote(b) : ` The file's stackup has KiCad's default εr 4.5, so it is also solved at 3.9 (${zOther.toFixed(1)} Ω) and judged on the end nearer the target: check the stackup against your fabricator's.`)
         + (fullSpeed(pair.role) && raw !== 'pass' ? FS_NOTE : '')
         + (pair.role.netclass || raw === 'pass' || fullSpeed(pair.role) ? '' : ` The ${pair.role.z} Ω target is the usual one for ${pair.role.label}: if you designed for another, name the netclass after its impedance (for example "${classTag(pair.role.kind)}_${pair.role.z === 100 ? 90 : 100}R"), or set the interface in the fast-net list on the Board check page.`);
@@ -770,7 +800,7 @@ export function returnVias(b: Board, intent: Intent): Finding[] {
     return r ? [{ layer: r, net: localNet(b, r, at) ?? planeNet[r] }] : [];
   };
   for (const f of fastNets(intent)) {
-    const fast = f.role.rate >= 1e9;
+    const fast = f.role.rate >= 1e9 && !guessed(f);
     const it = f.nets.length === 2 ? 'The pair' : 'The trace';
     let worst: { d: number; at: Pt; from: string; to: string; net: string; diffNet: boolean } | null = null;
     for (const v of b.vias.filter((x) => f.nets.includes(x.net))) {
@@ -983,7 +1013,21 @@ export function planeGaps(b: Board, intent: Intent): Finding[] {
     if (over >= 1 && iso) { out.push({ rule: 'gaps', severity: 'info', title: `${f.name}: ${over.toFixed(1)} mm over a cleared area near the RJ45`, detail: 'The plane is usually cleared around the RJ45 and the magnetics on purpose, to isolate the cable side. Check that the gap is only that isolation area.', nets: f.nets, layer: layerAt, at }); continue; }
     // An antenna on the net (a chip, PCB or wire antenna at its end): the ground is kept away from the
     // radiating part on purpose, and the trace that is itself the element (ULX3S's 433 MHz) has none under it.
-    const antenna = f.role.kind === 'rf' && b.parts.some((p) => (/^(AE|ANT)\d/i.test(p.ref) || /ANTENNA|(^|[^A-Z])ANT([^A-Z]|$)/i.test(`${p.lib} ${p.value}`)) && p.pads.some((q) => f.nets.includes(q.net)));
+    const isAnt = (p: Part) => /^(AE|ANT)\d/i.test(p.ref) || /ANTENNA|(^|[^A-Z])ANT([^A-Z]|$)/i.test(`${p.lib} ${p.value}`);
+    // Or one or two matching parts (an L, C or 0 Ω in series) away from it, with the gap within 8 mm of the antenna.
+    const nearAnt = () => {
+      if (!at) return false;
+      const reach = new Set(f.nets);
+      for (let k = 0; k < 2; k++) for (const p of b.parts) {
+        if (!/^(L|C|R|FB|Z)\d/i.test(p.ref) || !p.pads.some((q) => reach.has(q.net))) continue;
+        const ns = p.pads.map((q) => q.net).filter(Boolean);
+        if (ns.length === 2 && !ns.some((n) => GND.test(base(n)))) for (const n of ns) reach.add(n);
+      }
+      return b.parts.some((p) => isAnt(p) && p.pads.some((q) => reach.has(q.net) && dist(q.at, at!) < 8));
+    };
+    // Tracks that end nowhere, on a net with one pad, are the antenna itself, drawn in copper.
+    const drawn = f.nets.length === 1 && b.parts.reduce((k, p) => k + p.pads.filter((q) => q.net === f.nets[0]).length, 0) === 1;
+    const antenna = f.role.kind === 'rf' && (drawn || b.parts.some((p) => isAnt(p) && p.pads.some((q) => f.nets.includes(q.net))) || (over >= 1 && nearAnt()));
     if (over >= 1 && antenna) { out.push({ rule: 'gaps', severity: 'info', title: `${f.name}: ${over.toFixed(1)} mm over cleared copper at its antenna`, detail: 'The ground is kept away from an antenna and its radiating trace on purpose. Check that only the antenna end runs without a plane under it: the feedline from the radio to the antenna should stay over solid ground, at its impedance.', nets: f.nets, layer: layerAt, at }); continue; }
     const sp = split[2];
     const spIso = !!sp && f.role.kind === 'ethernet' && b.parts.some((p) => isIsolation(p) && dist(p.at, sp.at) < 15);
@@ -992,7 +1036,7 @@ export function planeGaps(b: Board, intent: Intent): Finding[] {
       const brk = atBreakout(sp.at);
       // A fix at multi-gigabit rates (USB 3, PCIe, SATA, HDMI, DisplayPort); slower links such as MIPI, USB 2.0
       // and Ethernet usually still work across one (a 1 Gb/s DSI clock lane over a split does), with less margin.
-      out.push({ rule: 'gaps', severity: spIso || brk || fullSpeed(f.role) ? 'info' : f.role.rate >= 2.5e9 && sp.ext >= 10 ? 'fail' : 'warn', title: `${f.name}: crosses a split in its reference plane`, detail: `On ${sp.layer} it crosses a gap in the plane on ${sp.plane} that runs ${long} mm across the trace. However narrow the split, the return current cannot cross it: it detours around the end of the split, and the loop it makes raises impedance, crosstalk and radiation. Route around the split, or bridge it with a stitching capacitor right next to the crossing.${spIso ? ' Near the RJ45 and magnetics the planes are usually cleared on purpose, for isolation: check it is only that.' : brk ? ' It is right at the pair\'s breakout from its pads or vias, or along a connector\'s pin row, where planes are often cut back: check the gap is no longer than that.' : ''}${fullSpeed(f.role) ? ' At USB full speed (12 Mb/s) this is mostly an emissions concern, not a signal one.' : ''}`, nets: f.nets, layer: sp.layer, at: sp.at });
+      out.push({ rule: 'gaps', severity: spIso || brk || fullSpeed(f.role) || guessed(f) ? 'info' : f.role.rate >= 2.5e9 && sp.ext >= 10 ? 'fail' : 'warn', title: `${f.name}: crosses a split in its reference plane`, detail: `On ${sp.layer} it crosses a gap in the plane on ${sp.plane} that runs ${long} mm across the trace. However narrow the split, the return current cannot cross it: it detours around the end of the split, and the loop it makes raises impedance, crosstalk and radiation. Route around the split, or bridge it with a stitching capacitor right next to the crossing.${spIso ? ' Near the RJ45 and magnetics the planes are usually cleared on purpose, for isolation: check it is only that.' : brk ? ' It is right at the pair\'s breakout from its pads or vias, or along a connector\'s pin row, where planes are often cut back: check the gap is no longer than that.' : ''}${fullSpeed(f.role) ? ' At USB full speed (12 Mb/s) this is mostly an emissions concern, not a signal one.' : ''}`, nets: f.nets, layer: sp.layer, at: sp.at });
       continue;
     }
     if (over < 1 && (half >= 2 || (split[1] && !atBreakout(split[1].at)))) {
@@ -1006,7 +1050,7 @@ export function planeGaps(b: Board, intent: Intent): Finding[] {
     }
     if (over < 1) out.push({ rule: 'gaps', severity: 'pass', title: `${f.name}: solid reference plane all the way`, detail: 'No part of it runs over a gap or void in the plane it is referenced to.', nets: f.nets });
     // A generic pair's speed is a guess (an FPGA bank's P/N pins may run at 50 MHz): a check at most.
-    else out.push({ rule: 'gaps', severity: fullSpeed(f.role) ? 'info' : over > 2 && f.role.rate >= 1e9 && f.role.kind !== 'pair' ? 'fail' : 'warn', title: `${f.name}: ${over.toFixed(1)} mm over a gap in its reference plane`, detail: `On ${layerAt} it crosses a gap in the plane on ${planeAt}, where there is no copper under it for its return current. That raises impedance, crosstalk and radiation. Route around the gap or fill the plane under it.${fullSpeed(f.role) ? ' At USB full speed (12 Mb/s) this is mostly an emissions concern, not a signal one.' : ''}`, nets: f.nets, layer: layerAt, at });
+    else out.push({ rule: 'gaps', severity: fullSpeed(f.role) || guessed(f) ? 'info' : over > 2 && f.role.rate >= 1e9 && f.role.kind !== 'pair' ? 'fail' : 'warn', title: `${f.name}: ${over.toFixed(1)} mm over a gap in its reference plane`, detail: `On ${layerAt} it crosses a gap in the plane on ${planeAt}, where there is no copper under it for its return current. That raises impedance, crosstalk and radiation. Route around the gap or fill the plane under it.${fullSpeed(f.role) ? ' At USB full speed (12 Mb/s) this is mostly an emissions concern, not a signal one.' : ''}`, nets: f.nets, layer: layerAt, at });
   }
   return out;
 }
@@ -1019,7 +1063,7 @@ export function pairCoupling(b: Board, intent: Intent): Finding[] {
     const { sections, total, coupled } = pairSections(b, pair);
     if (!sections.length) {
       // Never side by side at all: the halves are routed apart (or one is missing).
-      if (total >= 10) out.push({ rule: 'coupling', severity: fullSpeed(pair.role) ? 'info' : pair.role.rate >= 2.5e9 ? 'fail' : 'warn', title: `${pair.name}: the two halves take separate routes`, detail: `None of its ${total.toFixed(1)} mm runs side by side with its partner. Apart, they are two single-ended lines with no differential impedance, they pick up noise differently, and their lengths and delays drift. Route them together with KiCad's differential pair router (6).`, nets: [pair.p, pair.n] });
+      if (total >= 10) out.push({ rule: 'coupling', severity: fullSpeed(pair.role) || guessed(pair) ? 'info' : pair.role.rate >= 2.5e9 ? 'fail' : 'warn', title: `${pair.name}: the two halves take separate routes`, detail: `None of its ${total.toFixed(1)} mm runs side by side with its partner. Apart, they are two single-ended lines with no differential impedance, they pick up noise differently, and their lengths and delays drift. Route them together with KiCad's differential pair router (6).`, nets: [pair.p, pair.n] });
       continue;
     }
     const main = sections[0];
@@ -1027,13 +1071,13 @@ export function pairCoupling(b: Board, intent: Intent): Finding[] {
     // A stretch at another width as well is a neckdown (to pass between pins): the impedance rule solves it.
     const off = sections.filter((s) => s.layer === main.layer && Math.abs(s.w - main.w) < 0.005 && Math.abs(s.gap - main.gap) / main.gap > 0.3 && s.length >= short / 2);
     const loose = total - coupled;
-    const fast = pair.role.rate >= 1e9;
+    const fast = pair.role.rate >= 1e9 && !guessed(pair);
     const layersP = new Set(b.tracks.filter((t) => t.net === pair.p).map((t) => t.layer)), layersN = new Set(b.tracks.filter((t) => t.net === pair.n).map((t) => t.layer));
     const apart = [...layersP].filter((l) => !layersN.has(l)).concat([...layersN].filter((l) => !layersP.has(l)));
     // A fix at multi-gigabit rates; a 1 Gb/s MIPI lane routed loosely over 20 mm still works (HomeDeck's
     // camera and display do), with less margin.
     if (total >= Math.max(10, short) && coupled / total < 0.5) {
-      out.push({ rule: 'coupling', severity: fullSpeed(pair.role) ? 'info' : pair.role.rate >= 2.5e9 ? 'fail' : 'warn', title: `${pair.name}: the two halves take separate routes`, detail: `Only ${coupled.toFixed(1)} of ${total.toFixed(1)} mm run side by side${apart.length ? `, and they are on different layers (${apart.join(', ')} carries one half only)` : ''}. Apart, they are two single-ended lines with no differential impedance, they pick up noise differently, and their lengths and delays drift. Route them together with KiCad's differential pair router (6), keeping the gap constant and both halves on the same layers.`, nets: [pair.p, pair.n] });
+      out.push({ rule: 'coupling', severity: fullSpeed(pair.role) || guessed(pair) ? 'info' : pair.role.rate >= 2.5e9 ? 'fail' : 'warn', title: `${pair.name}: the two halves take separate routes`, detail: `Only ${coupled.toFixed(1)} of ${total.toFixed(1)} mm run side by side${apart.length ? `, and they are on different layers (${apart.join(', ')} carries one half only)` : ''}. Apart, they are two single-ended lines with no differential impedance, they pick up noise differently, and their lengths and delays drift. Route them together with KiCad's differential pair router (6), keeping the gap constant and both halves on the same layers.`, nets: [pair.p, pair.n] });
       continue;
     }
     if (total < 5 && !off.length) { out.push({ rule: 'coupling', severity: 'pass', title: `${pair.name}: short connection, ${total.toFixed(1)} mm`, detail: 'Too short for its coupling to matter.', nets: [pair.p, pair.n] }); continue; }
@@ -1050,12 +1094,12 @@ export function pairCoupling(b: Board, intent: Intent): Finding[] {
 // ---------- rule 6: decoupling capacitors close to IC power pins ----------
 
 const POWER = /^(\+?\d+V\d*|\+?\d+V\d+|V(CC|DD|DDA|DDIO|DDQ|IO|CORE|BAT|IN|SYS|3V3|5V|1V8|1V2)[A-Z0-9_]*|\+[0-9A-Z_.]+|[0-9]+V[0-9]*_?[A-Z]*)$/i;
-export const GND = /^(GND|AGND|DGND|PGND|SGND|CGND|GNDA|GNDD|GNDREF|GNDPWR|GND_?ISO|VSS|VSSA|VSSQ|GROUND|EARTH|0V)$/i;
+export const GND = /^(GND|AGND|DGND|PGND|SGND|CGND|GNDA|GNDD|GNDREF|GNDPWR|GND_?ISO|VSS|VSSA|VSSQ|GROUND|EARTH|0V|\w*[A-Z]_0V)$/i;
 
 // Rails named with a prefix or suffix around the voltage: PS_3V3, PL_1V8, 3V3_AUX, VDD_1P8, P1V2.
 // The voltage leads the name, after at most a short prefix: not a signal named for its level (I2C_SDA_3V3).
 // A control or status line named for its rail (5V_ENABLE, 3V3_PG, VDD_SENSE) is a signal, not the rail.
-const RAIL_SIGNAL = /(^|_|\d)(EN|ENA|ENABLE|PG|PGOOD|POK|PWRGD|GOOD|OK|FAULT|FLT|ALERT|SENSE|SNS|FB|MON|DET|CTRL)\d?$|^(LED|IND|SIG|MON|DET|EN|PG|SENSE)_/i;
+const RAIL_SIGNAL = /(^|_|\d)(EN|ENA|ENABLE|PG|PGOOD|POK|PWRGD|GOOD|OK|FAULT|FLT|ALERT|SENSE|SNS|FB|MON|DET|CTRL)\d?$|^(LED|IND|SIG|MON|DET|EN|PG[PN]?|SENSE|RGB|PIX|NEO)_|_EN_\d+V|^(V?BATT?|VBUS|VIN|VSYS)\d?_?(ADC|DIV|MEAS|AIN|SENS)\d?$|^ADC_\d+V\d*_DIV$|^V?BATT?_?(N|NEG|MINUS)$|(^|_)(BUTTON|BTN)\d*$|(^|_)(SDA|SCL|SDI|SDO|SCK|SCLK|MOSI|MISO)_\d+V/i;
 export const isPower = (n: string) => !RAIL_SIGNAL.test(n) && (POWER.test(n) || /^([A-Z]{1,4}_?|[A-Z]+\d[A-Z0-9]*_)?\d{1,2}V\d{0,2}(_[A-Z0-9]+)*$/i.test(n) || /^([A-Z]{1,4}_?)?\d{1,2}P\d{1,2}V?(_[A-Z0-9]+)*$/i.test(n));
 
 const boardNorm = new WeakMap<Board, number>();
@@ -1065,31 +1109,56 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
   // footprints carry) don't count, and a 4-terminal part on the same two nets is still a capacitor.
   // A chip's own ground pin on a net of its own (an iCE40's GNDPLL, an ADC's AGND before the star point) is
   // ground for the capacitor across that chip's supply pin too.
-  const ownGnd = new Set(b.parts.flatMap((p) => p.pads.filter((q) => q.net && /^(A|D|P|S)?(GND|VSS)\w*$/i.test((q.fn ?? '').trim()) && (!q.type || /power|passive/.test(q.type))).map((q) => q.net)));
-  const caps = b.parts.filter((p) => /^C\d+/.test(p.ref) && new Set(p.pads.filter((q) => q.net).map((q) => q.net)).size === 2 && p.pads.some((q) => GND.test(base(q.net)) || ownGnd.has(q.net)))
+  // Older files carry no pin names: a net named for a PLL's ground (GNDPLL0, PLL_GND) is that ground too.
+  const ownGnd = new Set([...b.parts.flatMap((p) => p.pads.filter((q) => q.net && /^(A|D|P|S)?(GND|VSS)\w*$/i.test((q.fn ?? '').trim()) && (!q.type || /power|passive/.test(q.type))).map((q) => q.net)),
+    ...b.nets.filter((n) => /^(GND|VSS)_?PLL\d*$|^PLL_?(GND|VSS)\d*$/i.test(base(n)))]);
+  // Capacitors by reference, and by a descriptive one with a capacitance for a value (C_byp3, 100nF).
+  // So is the zero of an isolated or floating side (a gate driver's COM_LS, a CAN transceiver's CAN_GND).
+  const zero = returns(b);
+  const caps = b.parts.filter((p) => isCap(p) && new Set(p.pads.filter((q) => q.net).map((q) => q.net)).size === 2 && p.pads.some((q) => GND.test(base(q.net)) || ownGnd.has(q.net) || zero.has(q.net)))
     .map((p) => ({ ...p, pads: p.pads.filter((q) => q.net) }));
   // Regulators, modules (decoupled inside) and ESD arrays are left out.
   // Regulators and power-path parts (eFuses, hot-swap, PoE controllers, DC/DC bricks) are fed and
   // filtered by their own power design, not decoupled like a logic IC: left out, by name or by a pin on a
   // switching node.
   // Load switches (SLG59, TPS22, AP22, NCP45, FPF, SiP32, TCK1, RT974x, AOZ13) switch a rail on, too.
-  const POWER_PART = /MAX4020\d|LM6620|LTC441\d|IDEAL.?DIODE|SLG59|SY628\d|TPSM\d|LMZ\d|MPM\d|RPM\d|LTM\d|TPS22|AP22\d|NCP45|FPF\d|SIP32|TCK1\d|RT974|AOZ13|MIC20\d\d|REG|LDO|BUCK|BOOST|DC-?DC|AMS1117|LM317|TPS6|TPS7|TLV7|LP59|LP38|LT1\d{3}|LT3\d{3}|MIC5|ADP1|ADP7|NCP1|XC62|RT9|AP21|LD11|SPX|TPS2[0-9]{3}|TPS25|LTC4|LT8|LM5|MP[0-9]{4}|SIC4|ISL8|RT[0-9]{4}|^ULS|^ULE|^UWE|^R-78|TRACO|EFUSE|HOT.?SWAP|POE|WROOM|WROVER|MODULE|-MINI|ESD|TVS|TPD\d|SRV0|USBLC|PESD|RCLAMP|SP05|PRTR|NUP\d|ESDA|IP42/i;
-  const SWITCH_NODE = /(^|_)(SW|LX|PHASE|BOOT|BST)\d?(_|$)/i;
-  const PIN_NET = /(^|_)(SW|LX|PHASE|BOOT|BST|FB|EN|PG|PGOOD|SENSE|SNS|COMP|SS|ILIM|ISET|IREF|RSET|RT|CS|TRK|MODE|ADJ)\d?(_|$)/i;
+  const POWER_PART = /MAX4020\d|LM6620|LTC441\d|IDEAL.?DIODE|SLG59|SY628\d|TPSM\d|LMZ\d|MPM\d|RPM\d|LTM\d|TPS22|AP22\d|NCP45|FPF\d|SIP32|TCK1\d|RT974|AOZ13|MIC20\d\d|REG|LDO|BUCK|BOOST|DC-?DC|AMS1117|LM317|TPS6|TPS7|TLV7|LP59|LP38|LT1\d{3}|LT3\d{3}|MIC5|ADP1|ADP7|NCP1|XC62|RT9|AP21|LD11|SPX|TPS2[0-9]{3}|TPS25|LTC4|LT8|LM5|MP[0-9]{4}|SIC4|ISL8|RT[0-9]{4}|^ULS|^ULE|^UWE|^R-78|TRACO|EFUSE|HOT.?SWAP|POE|WROOM|WROVER|MODULE|-MINI|ESD|TVS|TPD\d|SRV0|USBLC|PESD|RCLAMP|SP05|PRTR|NUP\d|ESDA|IP42|BM13\d\d|ULN2[08]\d\d|TBD62[03]\d\d|(^|[^A-Z0-9])(4N[23]\d|MOC30\d\d|CNY17|SFH61\d|PC8[1-4]\d|LTV-?8\d\d|EL8\d\d|TLP(18[1-9]|28\d|29\d|521|621|785)|ILQ\d|ILD\d)/i;
+  // Also one named for the rail it makes: SW3V3, 1V0SW, LX_1V8.
+  const SWITCH_NODE = /(^|_)(SW|LX|PHASE|BOOT|BST)\d?(_|$)|^(SW|LX)_?\d+V\d*$|\d+V\d*_?(SW|LX)$/i;
+  // A signal named for its polarity (an amplifier's +OUT_L, an op-amp's -IN) is not a rail, whatever its '+'.
+  const PIN_NET = /(^|_)(SW|LX|PHASE|BOOT|BST|FB|EN|PG|PGOOD|SENSE|SNS|COMP|SS|ILIM|ISET|IREF|RSET|RT|CS|TRK|MODE|ADJ)\d?(_|$)|^[+-]_?(OUT|IN|SPK|SPEAKER|HP|LINE|MIC|AUDIO|SIG)/i;
   // A switching node drives an inductor; a net only named _SW (a load switch's output, P1_SW) does not.
   const onInductor = new Set(b.parts.filter((p) => /^L\d+/.test(p.ref)).flatMap((p) => p.pads.map((q) => q.net)));
   // A switching regulator drives an inductor from a pin that is not a rail: its switch node, often an
   // unnamed net (Net-(U11-SW)).
   // An unnamed net on an inductor with a capacitor to ground on it is a supply fed through a ferrite bead
   // (a PHY's analog supply, say), not a switch node, which carries no capacitor to ground.
-  const capped = new Set(b.parts.filter((p) => /^C\d+/.test(p.ref) && p.pads.some((q) => GND.test(base(q.net)))).flatMap((p) => p.pads.map((q) => q.net)));
+  const capped = new Set(b.parts.filter((p) => isCap(p) && p.pads.some((q) => GND.test(base(q.net)))).flatMap((p) => p.pads.map((q) => q.net)));
   const switcher = (p: Part) => p.pads.some((q) => q.net && onInductor.has(q.net) && (SWITCH_NODE.test(base(q.net)) || (!isPower(base(q.net)) && !GND.test(base(q.net)) && /^NET-\(/i.test(base(q.net)) && !capped.has(q.net))));
   // Connectors and module sockets with a U reference (a SoM connector) are not ICs to decouple.
-  // Dev boards and modules soldered on (Pi Pico, Pro Micro, NodeMCU, XIAO, a W5500 or nRF24 breakout)
-  // carry their own decoupling.
+  // Dev boards and modules soldered on (Pi Pico, Pro Micro, NodeMCU, XIAO, a W5500 or nRF24 breakout, an
+  // Adafruit or SparkFun board, a LoRa, Bluetooth or u-blox GNSS module, a Tang Nano) carry their own decoupling.
+  // An MQ gas sensor is a heater and a sensing resistor, with nothing to decouple. A chip's name on one row of
+  // holes is a breakout board too (an ADS1115 on ten pins).
   // The footprint's name, and its library's only where that is one of KiCad's (Connector_*, RF_Module): a
   // project library named CM5CarrierV2 or core_parts says nothing about each part.
-  const notIc = (p: Part) => /CONN|SOCKET|RJ-?45|MAGJACK|8P8C|HR911|HEADER|SODIMM|DIMM|SOM|MODULE|RECEPTACLE|BREAKOUT|RPI_PICO|(^|[^A-Z])PICO([^A-Z]|$)|PRO_?MICRO|ELITE-?C|NICE.?NANO|NODEMCU|DEVKIT|RP2040-ZERO|XIAO|TTGO|LILYGO|T-DISPLAY|WEMOS|D1.?MINI|ARDUINO|TEENSY|FEATHER|QT.?PY|KB2040|BLACK.?PILL|BLUE.?PILL|[-_]MINI([^A-Z]|$)|(^|[^A-Z])CORE([^A-Z]|$)/i.test(`${p.value} ${p.lib.split(':').pop()} ${/^(Connector|Socket|Module|RF_Module|MCU_Module)/i.test(p.lib) ? p.lib.split(':')[0] : ''}`);
+  const notIc = (p: Part) => /^\d{8,10}(\s|$)|(^|[^A-Z])STAMP([^A-Z]|$)|CONN|SOCKET|RJ-?45|MAGJACK|8P8C|HR911|HEADER|SODIMM|DIMM|SIMM|(^|[^A-Z])SIM-?(30|72)([^0-9]|$)|SOM|MODULE|HOLYIOT|(^|[^A-Z0-9])E(73|104|22|28|32)-\d+[GM]\d*|RECEPTACLE|BREAKOUT|RPI_PICO|(^|[^A-Z])PICO([^A-Z]|$)|PRO_?MICRO|ELITE-?C|NICE.?NANO|NODEMCU|DEVKIT|RP2040-ZERO|XIAO|XAIO|VOCORE|(^|[^A-Z])FK\d{3}M\d|TTGO|LILYGO|T-DISPLAY|WEMOS|D1.?MINI|ARDUINO|TEENSY|FEATHER|QT.?PY|KB2040|BLACK.?PILL|BLUE.?PILL|ADAFRUIT|SPARKFUN|POLOLU|WAVESHARE|SUPER_? ?-?MINI|TRINKET|NUCLEO|CY8CKIT|LAUNCHXL|DAISY|LP-MSPM|MEGA_?2560_?PRO|ESP32-[A-Z]\d-ZERO|(^|[^A-Z])RA-0\d|(^|[^A-Z])BE-\d{3}|LEVEL.?(SHIFT|CONV)|TM1637|NICERF|LORA1[12]\d\d|FSC-|FEASYCOM|MAX-M\d|NEO-M\d|SAM-M\d|ZOE-M\d|QUECTEL|(^|[^A-Z])L(C)?(7[06]|8[06]|29|96)[A-Z]{0,6}([^A-Z0-9]|$)|EBYTE|E22-|E220-|HOPERF|RFM9\d|TANG.?NANO|TANG.?PRIMER|(^|[^A-Z])MQ-?(\d+|X+)([^A-Z0-9]|$)|[-_]MINI([^A-Z]|$)|(^|[^A-Z])CORE([^A-Z]|$)|BOARD([^A-Z]|$)|[-_]BOB([^A-Z]|$)/i.test(`${p.value} ${p.lib.split(':').pop()} ${/^(Connector|Socket|Module|RF_Module|MCU_Module)/i.test(p.lib) ? p.lib.split(':')[0] : ''}`) || (strip(p) && !/SIP|SIL|MPX|URB\d/i.test(`${p.value} ${p.lib}`)) || converterBoard(p) || /^(BSC\d{3}[NP]|BSZ\d{3}|CSD[1-8]\d{4}|IRF|IRL[A-Z]*\d|SI\d{4}[A-Z]{0,2}D[SYNPV]|AO\d{4}|PSMN|NTMFS)/i.test(p.value);
+  // A pin's name, without KiCad's pad suffix (A_2 on pad 2); none when it is only the pad's number.
+  const pinName = (q: Pad) => { const t = (q.fn ?? '').trim().replace(new RegExp(`_${q.num}$`), ''); return t === q.num ? '' : t; };
+  const OWN_SUPPLY = /^(A|D|P)?V_?\{?(CC|DD|S)|^V\+$|^\+V|^V$|^VS\+$/i;
+  const LIKE_SUPPLY = /V|PWR|POWER|SUPPLY|BAT|LDO|REG|DCDC|^OUT|^\+?\d+(\.\d+)?V/i;
+  const PLAIN_RAIL = /^\+?\d+(\.\d+)?V\d*$|^\+?\d+V\d+$|^\+?(A|D|P|IO|O)?V_?(CC|DD)|^\+?V(BUS|BAT|BATT|IN|SYS|IO)$|^\+/i;
+  // A module soldered on by the pads along its edges (1.1 mm apart or more, on three sides, 14 mm across): it has
+  // capacitors of its own inside, so a far one is a check. A PLCC has the same pitch and none.
+  const soldered = (p: Part) => {
+    const q = p.pads.filter((x) => x.net && !x.drill);
+    if (q.length < 16 || /PLCC|QFP|LCC-?\d/i.test(p.lib)) return false;
+    const xs = q.map((x) => x.at.x), ys = q.map((x) => x.at.y), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    if (Math.max(x1 - x0, y1 - y0) < 14) return false;
+    const gaps = q.map((x) => Math.min(...q.filter((y) => y !== x).map((y) => dist(x.at, y.at)))).sort((x, y) => x - y);
+    const sides = [q.filter((x) => x.at.x - x0 < 1), q.filter((x) => x1 - x.at.x < 1), q.filter((x) => x.at.y - y0 < 1), q.filter((x) => y1 - x.at.y < 1)].filter((s) => s.length >= 5).length;
+    return gaps[Math.floor(gaps.length / 2)] >= 1.05 && sides >= 3 && q.length < 120;
+  };
   // The fix is for ICs on fast nets or big ones (FPGAs, SoCs, memories); a level shifter or a slow
   // controller with a distant capacitor is a check.
   const fastNet = new Set(intent ? [...intent.pairs.filter((x) => x.role.rate >= 1e9).flatMap((x) => [x.p, x.n]), ...intent.singles.map((x) => x.net)] : []);
@@ -1115,7 +1184,8 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
     if (ds.length >= 5) boardNorm.set(b, ds[Math.floor(ds.length / 2)]);
   }
   // A big chip with a switcher of its own (a LAN7800's 1.2 V) still needs its other rails decoupled.
-  for (const ic of b.parts.filter((p) => /^(U|IC)\d+/.test(p.ref) && p.pads.length >= 5 && !POWER_PART.test(p.value) && !notIc(p) && (!switcher(p) || p.pads.length >= 40))) {
+  // An LDO's capacitors are checked by the regulator rule (design.ts), which would otherwise report the same one twice.
+  for (const ic of b.parts.filter((p) => /^(U|IC)\d+/.test(p.ref) && p.pads.length >= 5 && !POWER_PART.test(p.value) && !notIc(p) && !LDO.test(p.value) && (!switcher(p) || p.pads.length >= 40))) {
     const byNet = new Map<string, Pt[]>();
     // KiCad 6 and later write each pin's electrical type: a rail-named net on a logic input or output (an
     // LED_1V2 indicator line into a gate, an OE pin tied high) is not this chip's supply.
@@ -1123,20 +1193,52 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
     // often mark supplies as passive or bidirectional.
     const SUPPLY_PIN = /^(A|D|P|IO)?V(CC|DD|IO|BAT|IN|REF|DDIO|DDA|DDQ|CCIO|CCA|CORE)|^(VCC|VDD|PWR|POWER|SUPPLY|VS|VP)\d*([_.]|$)/i;
     // A power output stays: a chip's own regulator output (a USB PHY's VDD33) needs its capacitor to be stable.
-    const notSupply = (q: Pad) => !!q.type && !SUPPLY_PIN.test(q.fn ?? '') && /^(input|output|bidirectional|tri_state|open_collector|open_emitter|no_connect|free)$/.test(q.type);
+    // An analog input named VIN (a codec's VIN1P, VINL) is a signal, not a supply.
+    const ANALOG_IN = /^A?VIN\d*[PNLRM+-]$|^VIN[LR]\d*$/i;
+    // A divider's tap into one pin of the chip (ADC_5V, measuring the 5 V rail): only resistors and capacitors feed it.
+    const tap = (n: string) => { const on = b.parts.flatMap((p) => p.pads.filter((q) => q.net === n).map(() => p)).filter((p) => !/^(C|TP)\d/.test(p.ref)); return on.length >= 3 && on.filter((p) => p === ic).length === 1 && on.filter((p) => /^R\d/.test(p.ref)).length === on.length - 1 && /ADC|MEAS|SENS|MON|DIV/i.test(n); };
+    // The pin's only feed is a resistor of 470 Ω or more, with a filter capacitor: a voltage it measures (Vin on an ADC pin), not a supply.
+    const measured = (q: Pad) => {
+      if (/^power/.test(q.type ?? '') || SUPPLY_PIN.test(q.fn ?? '')) return false;
+      const on = b.parts.flatMap((p) => p.pads.filter((x) => x.net === q.net).map(() => p)).filter((p) => !/^(C|TP)\d/.test(p.ref));
+      return on.length === 2 && on.includes(ic) && on.some((p) => /^R\d/.test(p.ref) && (ohms(p.value) ?? 0) >= 470) && !b.zones.some((z) => z.net === q.net);
+    };
+    const notSupply = (q: Pad) => tap(q.net) || measured(q) || !!q.type && (!SUPPLY_PIN.test(q.fn ?? '') || ANALOG_IN.test(q.fn ?? '')) && /^(input|output|bidirectional|tri_state|open_collector|open_emitter|no_connect|free)$/.test(q.type);
     // A supply pin by name and type (VDD, AVDDH, VCCIO: power_in or untyped) on a net not named as a rail
     // (AVDDH, VBUS, PWR_PIR) is a supply too, when a capacitor to ground sits somewhere on that net.
     // Not a reference input (VREF), which draws no switching current; and the capacitor has to be a plain
     // two-terminal one (a three-terminal feed-through filter on VDDA is the filter, not a missing capacitor).
     const byPin = (q: Pad) => !!q.fn && SUPPLY_PIN.test(q.fn) && !/REF/i.test(q.fn) && (!q.type || q.type === 'power_in' || q.type === 'passive') && caps.some((c) => c.pads.some((x) => x.net === q.net)) && !/^unconnected-/i.test(q.net);
-    for (const pad of ic.pads) if (pad.net && (isPower(base(pad.net)) || byPin(pad)) && !GND.test(base(pad.net)) && !PIN_NET.test(base(pad.net)) && !notSupply(pad) && !shifted(pad.net)) byNet.set(pad.net, [...(byNet.get(pad.net) ?? []), pad.at]);
+    // A Hall current sensor's primary (IP+ and IP−, pads 4 and 5 of an ACS758, 1 to 4 of an ACS712) carries the
+    // measured current, not the chip's supply.
+    const primary = (q: Pad) => /^IP[+-]?\d?$/i.test((q.fn ?? '').trim()) || (!q.fn && ((/ACS7(58|70|72|80)/i.test(ic.value) && /^[45]$/.test(q.num)) || (/ACS7(1\d|2\d)/i.test(ic.value) && /^[1-4]$/.test(q.num))));
+    // A SIM's supply (an nRF91's SIM_1V8, a modem's VSIM or USIM_VDD) is the chip's output to the card, decoupled at
+    // the holder. A backup supply (an STM32's VBAT, VBAT_RTC, V_BCKP) draws microamps from a coin cell or supercap.
+    const aside = (q: Pad) => { const f = (q.fn ?? '').toUpperCase().replace(/_\d+$/, ''), n = base(q.net).toUpperCase(); return [f, n].some((t) => /^(V_?SIM\d?|U?SIM\d?_?(VDD|VCC|1V8|3V0?|PWR)|((HDMI|RX|TX|DDC)\d?_?)+5V|UIM_?(VCC|PWR)|VDD_?SIM|VUSIM\d?|VBAT_?(RTC|BKP|BAK)|RTC_?VBAT|V_?BCKP|V_?BACKUP|VBAK|VRTC)$/.test(t)) || (/^(VBAT|VBATT|VBACKUP)$/.test(f) && /STM32|GD32|AT32|LPC\d|ATSAM|SAM[DEL]\d|EFM32|EFR32|DS3[12]\d\d|DS13\d\d|PCF85\d\d|PCF2\d{3}|RV-?\d{4}|M41T|MCP79\d|ISL12\d\d|AB\d{4}|BQ32\d/i.test(ic.value)); };
+    // A regulator's or sequencer's control pin (EN, PG, FB, SW) on a net named like a rail (PG5V, a power-good
+    // line into an enable) is not a supply.
+    const ctrlPin = (q: Pad) => { const t = pinNames(q); return t.length > 0 && t.every((x) => /^(EN|ENABLE|PG|PGOOD|PWRGD|POK|FB|VFB|SW|LX|PH|PHASE|BOOT|BST|CB|SS|TR|RT|COMP|ILIM|MODE|SYNC|ADJ)$/.test(x)); };
+    // Nor is a port pin that measures a rail (an STM32's PB0 on VBAT).
+    const portPin = (q: Pad) => { const t = pinNames(q); return t.length > 0 && /^(P[A-K]\d{1,2}|GPIO\d+|IO\d+)$/.test(t[0]); };
+    // Where the chip names its own supply pin, another of its pins on the rail is an input tied high (a gate's A, an
+    // op-amp's IN+, a current sensor's IN-, an enable), whatever its type says: custom symbols leave it passive.
+    const own = ic.pads.some((q) => OWN_SUPPLY.test(pinName(q)));
+    const tied = (q: Pad) => own && !!pinName(q) && !/^power/.test(q.type ?? '') && !LIKE_SUPPLY.test(pinName(q));
+    // A pin without a supply's name, on a net named for a voltage and something else (CLK_5V, 12V_ON, M1V), with no
+    // capacitor and only a few parts: a signal. And a reference into one is an input.
+    const signal = (q: Pad) => !/^power/.test(q.type ?? '') && !LIKE_SUPPLY.test(pinName(q)) && ((!PLAIN_RAIL.test(base(q.net)) && !caps.some((c) => c.pads.some((x) => x.net === q.net)) && b.parts.filter((p) => p.pads.some((x) => x.net === q.net)).length <= 4) || /^V?REF/i.test(base(q.net)));
+    const opamp = opampSupplies(ic);
+    for (const pad of ic.pads) if (pad.net && !primary(pad) && !aside(pad) && !ctrlPin(pad) && !portPin(pad) && (!opamp || opamp.has(pad.num)) && (isPower(base(pad.net)) || byPin(pad)) && !GND.test(base(pad.net)) && !PIN_NET.test(base(pad.net)) && !notSupply(pad) && !shifted(pad.net) && !tied(pad) && !signal(pad)) byNet.set(pad.net, [...(byNet.get(pad.net) ?? []), pad.at]);
     const xs = ic.pads.map((q) => q.at.x), ys = ic.pads.map((q) => q.at.y);
     const box = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
     // Inner pads that are not ground: a QFN's exposed pad, split into a dozen paste and via pads, is ground.
-    const grid = ic.pads.filter((q) => q.net && !GND.test(base(q.net)) && Math.min(q.at.x - box.x0, box.x1 - q.at.x, q.at.y - box.y0, box.y1 - q.at.y) > 1.5).length >= 16;
+    // A flat pack set at 45° has its pads inside a square box too: it is no grid.
+    const grid = !/QFP|QFN|PLCC|TQ\d{2,3}\b/i.test(`${ic.lib} ${ic.value}`) && !((ic.pads[0]?.rot ?? 0) % 90) && ic.pads.filter((q) => q.net && !GND.test(base(q.net)) && Math.min(q.at.x - box.x0, box.x1 - q.at.x, q.at.y - box.y0, box.y1 - q.at.y) > 1.5).length >= 16;
     for (const [net, pins] of byNet) {
       let cap = '';
-      const capPads = caps.flatMap((c) => c.pads.filter((q) => q.net === net).map((q) => ({ ref: c.ref, at: q.at })));
+      let capPads = caps.flatMap((c) => c.pads.filter((q) => q.net === net).map((q) => ({ ref: c.ref, at: q.at })));
+      // A reference that dislikes a bare capacitor (a TL431) has it behind a few ohms.
+      if (!capPads.length) capPads = b.parts.filter((r) => /^R\d/.test(r.ref) && r.pads.length === 2 && r.pads.some((q) => q.net === net) && (ohms(r.value) ?? 99) <= 10).flatMap((r) => { const n = r.pads.find((q) => q.net !== net)?.net, on = n ? b.parts.filter((p) => p !== r && p.pads.some((q) => q.net === n)) : []; return on.length && on.every((p) => caps.some((c) => c.ref === p.ref)) ? on.map((c) => ({ ref: c.ref, at: c.pads.find((q) => q.net === n)!.at })) : []; });
       if (!capPads.length) { out.push({ rule: 'decoupling', severity: 'warn', title: `${ic.ref} ${base(net)}: no decoupling capacitor`, detail: `No capacitor to ground sits on ${base(net)}, which powers ${ic.ref} (${ic.value}).`, nets: [net], at: pins[0] }); continue; }
       const nearest = (pin: Pt) => capPads.reduce((m, c) => (dist(c.at, pin) < m.d ? { d: dist(c.at, pin), ref: c.ref } : m), { d: Infinity, ref: '' });
       // Fed from a plane (a pour of this net under most of these pins): the plane spreads the current over
@@ -1148,7 +1250,7 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
       if (grid) {
         let d = Infinity; cap = '';
         for (const c of capPads) { const dx = Math.max(box.x0 - c.at.x, 0, c.at.x - box.x1), dy = Math.max(box.y0 - c.at.y, 0, c.at.y - box.y1), e = Math.hypot(dx, dy); if (e < d) { d = e; cap = c.ref; } }
-        const sev: Severity = d <= 5 ? 'pass' : d <= 10 ? 'warn' : big(ic) ? 'fail' : 'warn';
+        const sev: Severity = d <= 5 ? 'pass' : d <= 10 ? 'warn' : big(ic) && !soldered(ic) ? 'fail' : 'warn';
         if (sev !== 'pass') out.push({ rule: 'decoupling', severity: sev, title: `${ic.ref} ${base(net)}: nearest capacitor ${d.toFixed(1)} mm from the package`, detail: `${ic.ref} (${ic.value}) is a ball grid, and its closest ${base(net)} capacitor, ${cap}, sits ${d.toFixed(1)} mm outside it. Put the small capacitors under the grid on the other side or right at its edge, with their vias straight into the ball fan-out, so every ball is a short path from one.`, nets: [net], at: pins[0] });
         continue;
       }
@@ -1160,7 +1262,7 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
         if (plane ? near.d < worst : near.d > worst) { worst = near.d; cap = near.ref; }
       }
       // A small, slow IC 5 to 10 mm from its capacitor is a check, not a fault.
-      let sev: Severity = worst <= 5 ? 'pass' : big(ic) ? (worst <= 10 ? 'warn' : 'fail') : worst <= 10 ? 'info' : 'warn';
+      let sev: Severity = worst <= 5 ? 'pass' : big(ic) && !soldered(ic) ? (worst <= 10 ? 'warn' : 'fail') : worst <= 10 ? 'info' : 'warn';
       // Against the designer's own pattern: where a capacitor sits beside nearly every supply pin, a pin left
       // without one stands out. Pins within 1.5 mm share a capacitor, so they count as one group. With three
       // or more groups whose median nearest capacitor is within 2 mm, a group over 4 mm and over 2.5 times
@@ -1196,8 +1298,10 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
       // distance, two thirds or less (a regulator's output capacitor, the next chip's 100 nF, a capacitor at the
       // connector or the supply's diode). This chip has none of its own.
       // Not for parts that draw no switching current: ESD clamps' reference pin, pass-FET translators (LSF,
-      // PCA9306), sequencers and supervisors.
-      const QUIET = /MG20\d\d|TPD\d|ESD|USBLC|PESD|SRV05|LSF0|NTB0|PCA930[46]|GTL200|LM3880|TPS38\d|APX80\d|MAX80\d|TLV80\d|MCP1(00|01|30)|STM6\d\d|TS3A|TMUX|SN74CBT|FSA\d/i;
+      // PCA9306), sequencers and supervisors; nor ideal diodes, power muxes and load switches, which sit in
+      // series on the rail and pass its current through (LM66100, TPS2116, TPS22918): the rail's own
+      // capacitors are theirs.
+      const QUIET = /MG20\d\d|TPD\d|ESD|USBLC|PESD|SRV05|LSF0|NTB0|PCA930[46]|GTL200|LM3880|TPS38\d|APX80\d|MAX80\d|TLV80\d|MCP1(00|01|30)|STM6\d\d|TS3A|TMUX|SN74CBT|FSA\d|LM66[12]00|TPS211[0-9]|TPS212[01]|TPS22\d{3}|LTC441[0-9]|MAX4020\d|LM7461\d|LM747\d\d|SIP32\d{3}|FPF2\d{3}|NCP45\d{3}|AP228\d|SLG59M/i;
       if (!big(ic) && worst > 4 && worst <= 10 && pins.length <= 2 && !QUIET.test(`${ic.value} ${ic.lib}`)) {
         const c = caps.find((x) => x.ref === cap)!, cp = c.pads.filter((q) => q.net === net);
         const owner = b.parts.filter((p) => p !== ic && /^(U|IC|VR|PS|Q|D|J|L|FB)\d/.test(p.ref) && !/LED/i.test(p.value)).flatMap((p) => p.pads.filter((q) => q.net === net).map((q) => ({ p, d: Math.min(...cp.map((x) => dist(x.at, q.at))) }))).reduce((m: { p: Part; d: number } | null, x) => (!m || x.d < m.d ? x : m), null);
@@ -1221,7 +1325,12 @@ export function decoupling(b: Board, intent?: Intent): Finding[] {
     const rails = [...new Set(m.pads.filter((q) => q.net && !GND.test(base(q.net)) && (q.type === 'power_in' || /^(3V3|VDD\d*|VCC\d*|VBAT|VIN|\+?3\.?3V)$/i.test(q.fn ?? '')) && isPower(base(q.net))).map((q) => q.net))];
     for (const net of rails.filter((n) => !allCaps.has(n))) out.push({ rule: 'decoupling', severity: 'warn', title: `${m.ref} ${base(net)}: no capacitor on the module's supply`, detail: `${m.ref} (${m.value}) is a module: it decouples itself inside, but its makers ask for bulk capacitance at its supply pin (Espressif: 10 µF and 0.1 µF at 3V3), as its radio draws bursts of hundreds of mA that the regulator alone does not follow. No capacitor to ground sits anywhere on ${base(net)}.`, nets: [net], at: m.pads.find((q) => q.net === net)!.at });
   }
-  return out;
+  // Pass-FET translators and analog switches (PCA9306, LSF0102, NTB0104, TS3A, TMUX, SN74CBT) draw no switching
+  // current: a distant capacitor on their VREF or EN pin is a note at most. So does an RFSW8006 RF switch (50 µA),
+  // whose own application circuit has no capacitor on VDD.
+  const PASS = /LSF0\d|NTB0\d|PCA930[46]|GTL200\d|TS3A\d|TMUX\d|SN74CBT|FSA\d|PI3USB|TS5A\d|RFSW\d/i;
+  const quiet = new Set(b.parts.filter((p) => PASS.test(p.value)).map((p) => p.ref));
+  return out.map((f) => (quiet.has(f.title.split(' ')[0]) && (f.severity === 'warn' || f.severity === 'fail') ? { ...f, severity: 'info' as Severity } : f));
 }
 
 /** Every rule, in report order. */
@@ -1352,7 +1461,7 @@ export function pourStitching(b: Board): Finding[] {
   };
   const tied = new Map<string, { n: number; worst: number; at: Pt; layer: string; area: number }>();
   let floating = 0, floatArea = 0, floatAt: Pt | undefined, floatLayer = '', floatDead = 0, floatElsewhere = true;
-  let single = 0, singleAt: Pt | undefined, singleLayer = '', singleExt = 0;
+  let single = 0, singleAt: Pt | undefined, singleLayer = '', singleExt = 0, short = 0;
   for (const z of b.zones) {
     if (!GND.test(base(z.net))) continue;
     if (planeNet[z.layer] && b.copper.length > 2 && planeNet[z.layer] === z.net && z.polys.length === 1) continue;
@@ -1374,6 +1483,9 @@ export function pourStitching(b: Board): Finding[] {
       }
       // Stitching only matters when there is ground on another layer to stitch it to.
       if (!groundOn(z.net, z.layer)) continue;
+      // A stub's length is from its tie to its far end. Under an eighth of a wavelength (2.5 times the stitching rule's twentieth) it
+      // is far from resonating anywhere below 1 GHz: worth knowing, not a mistake.
+      if (ties.length === 1 && area >= 50 && ext > lim && Math.max(...poly.map((v) => dist(v, ties[0]))) < 2.5 * lim) { short++; continue; }
       if (ties.length <= 1 && ext > lim && area >= 50) { single++; if (ext > singleExt) { singleExt = ext; singleAt = ties[0] ?? pins[0]?.at ?? { x: (bx.x0 + bx.x1) / 2, y: (bx.y0 + bx.y1) / 2 }; singleLayer = z.layer; } continue; }
       if (!ties.length) continue;
       // Planes are stitched by the vias of everything that passes through them: the spacing note is for pours.
@@ -1403,7 +1515,8 @@ export function pourStitching(b: Board): Finding[] {
     const fix = floatElsewhere ? 'Stitch it to the ground plane with vias, or let KiCad remove islands (zone properties).' : 'There is no ground on another layer for a via to reach: join it to a ground pin or to the rest of the pour on this layer, or let KiCad remove islands (zone properties).';
     out.push({ rule: 'emc', severity: 'warn', title: `${floating} ground pour ${floating === 1 ? 'island has' : 'islands have'} no via or pin`, detail: `The largest, ${floatArea.toFixed(0)} mm² on ${floatLayer}, is copper on a ground net with no via, pin or pad tying it to anything: floating copper picks up and re-radiates noise.${dead} ${fix}`, nets: [], layer: floatLayer, at: floatAt });
   }
-  if (single) out.push({ rule: 'emc', severity: 'warn', title: `${single} ground pour ${single === 1 ? 'piece is' : 'pieces are'} tied at one point only`, detail: `The longest, ${singleExt.toFixed(0)} mm across on ${singleLayer}, has at most one via or through-hole pin to the ground on the other layers. Copper held at one point is a stub antenna once it is longer than ${ghzNote} (about ${lambda20(singleLayer).toFixed(0)} mm here). Add stitching vias along it.`, nets: [], layer: singleLayer, at: singleAt });
+  if (single) out.push({ rule: 'emc', severity: 'warn', title: `${single} ground pour ${single === 1 ? 'piece is' : 'pieces are'} tied at one point only`, detail: `The longest, ${singleExt.toFixed(0)} mm across on ${singleLayer}, has at most one via or through-hole pin to the ground on the other layers. Copper held at one point is a stub: from about an eighth of a wavelength (${(2.5 * lambda20(singleLayer)).toFixed(0)} mm here at 1 GHz, the top of CISPR 32's radiated-emission range for most boards) it starts to work as an antenna. Add stitching vias along it.`, nets: [], layer: singleLayer, at: singleAt });
+  else if (short) out.push({ rule: 'emc', severity: 'info', title: `${short} small ground pour ${short === 1 ? 'piece is' : 'pieces are'} tied at one point only`, detail: `Each is longer than ${ghzNote}, and has one via or through-hole pin to the ground on the other layers. A second via at the far end makes it part of the ground instead of a stub.`, nets: [] });
   for (const e of tied.values()) out.push({ rule: 'emc', severity: 'info', title: `Ground pour on ${e.layer}: a point ${e.worst.toFixed(0)} mm from the nearest stitching via`, detail: `${e.n === 1 ? 'One piece of the pour' : `${e.n} pieces of the pour`} on ${e.layer} ${e.n === 1 ? 'has' : 'have'} copper farther from a via to ground than ${ghzNote} (about ${lambda20(e.layer).toFixed(0)} mm here). Between vias the pour can resonate; stitch it on a grid that spacing or finer, and along the board edge.`, nets: [], layer: e.layer, at: e.at });
   return out;
 }
@@ -1497,7 +1610,8 @@ export function capMounting(b: Board, intent?: Intent): Finding[] {
   for (const g of byRail.values()) {
     const w = g.reduce((m, x) => (x.nh > m.nh ? x : m));
     out.push({
-      rule: 'pdn', severity: b.stackupFrom === 'assumed' ? 'info' : 'warn',
+      // Under 2 nH it stays within what a good mounting has anyway.
+      rule: 'pdn', severity: b.stackupFrom === 'assumed' || w.nh < 2 ? 'info' : 'warn',
       title: `${w.ic} ${base(w.net)}: ${w.ref} reaches its via through ${w.len.toFixed(1)} mm of trace (+${w.nh.toFixed(1)} nH)`,
       detail: `${g.length === 1 ? w.ref : `${g.length} of its capacitors, worst ${w.ref},`} ${g.length === 1 ? 'connects' : 'connect'} to the plane through a trace: ${w.len.toFixed(1)} mm of ${w.w.toFixed(2)} mm on ${w.layer}, which works out to ${w.nh.toFixed(1)} nH over the plane below it. A whole capacitor mounting is 0.5 to 3.5 nH (Intel's PDN guide), so this trace alone can double the inductance between the capacitor and ${w.ic}, and it stops supplying fast current edges. Put the vias at the pads, or in them (TI's PDN guide), with short wide traces.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`,
       nets: [w.net], layer: w.layer, at: w.at,
@@ -1561,7 +1675,7 @@ export function railPlanes(b: Board): Finding[] {
 // ---------- rule 11: ESD protection placement ----------
 
 /** ESD and TVS protection parts, by reference, footprint and value. */
-const TVS_PART = /ESD|TVS|TPD\d|PESD|USBLC|RCLAMP|SP0[0-9]|SP3\d{3}|PRTR|IP4\d{3}|SRV05|NUP\d|ECMF|ESDA|PUSB|SM712|SMAJ|SMBJ|SMF\d|LXES|AZ\d{4}|D3V3|TVS\d|ESD\d|CDSOD|PGB\d|ULC\d|SZESD|SEMTECH/i;
+const TVS_PART = /ESD|TVS|TPD\d|PESD|USBLC|RCLAMP|SP0[0-9]|SP3\d{3}|PRTR|IP4\d{3}|SRV05|NUP\d|ECMF|ESDA|PUSB|SM712|SMAJ|SMBJ|SMF\d|LXES|AZ\d{4}|D3V3|TVS\d|ESD\d|CDSOD|PGB\d|ULC\d|SZESD|SEMTECH(?!.*(SX|LR|LLCC)1)/i;
 
 /**
  * Protection diodes on lines that leave the board. TI's ESD layout guide (SLVA680): place the TVS as near
@@ -1578,8 +1692,11 @@ export function esdPlacement(b: Board): Finding[] {
   const inductance = lineInductance(b);
   const quiet = (n: string) => GND.test(base(n)) || isPower(base(n));
   for (const d of tvs) {
-    const lines = [...new Set(d.pads.map((q) => q.net).filter((n) => n && !quiet(n)))];
+    // A supply on the array's VBUS pin (DS1_VBUS, CONTROL_5V, V_OUT) is held by its capacitors: where the strike goes is set by the signal lines.
+    const supply = (n: string) => (railVolts(n) ?? 0) !== 0 || /(^|_)(VBUS|V_?OUT|V_?IN|VREF|VCC|VDD|VBATT?)(_|\d|$)/.test(base(n));
+    const lines = [...new Set(d.pads.map((q) => q.net).filter((n) => n && !quiet(n) && !supply(n)))];
     let worstPlace: { net: string; conn: number; ic: number; cref: string; iref: string } | null = null;
+    let near: { net: string; d: number; ref: string } | null = null, chip: { d: number; ref: string } | null = null, both = false;
     for (const net of lines) {
       // This net's own route, every part on it an end (the diode included, which the bus-length walk skips).
       const map = laneLengths(b, net, quiet, true);
@@ -1592,18 +1709,24 @@ export function esdPlacement(b: Board): Finding[] {
         if (isConnector(other) && v < conn) { conn = v; cref = other.ref; }
         else if (/^(U|IC)\d/i.test(other.ref) && !TVS_PART.test(`${other.lib} ${other.value}`) && v < ic) { ic = v; iref = other.ref; }
       }
+      if (isFinite(conn) && !isFinite(ic) && (!near || conn < near.d)) near = { net, d: conn, ref: cref };
+      if (!isFinite(conn) && isFinite(ic) && (!chip || ic < chip.d)) chip = { d: ic, ref: iref };
       if (!isFinite(conn) || !isFinite(ic)) continue;
+      both = true;
       // Clearly nearer the IC: over twice as far from the connector, and 10 mm or more from it. (On Ethernet the
       // diode often sits on the PHY side of the magnetics, about midway: that is left alone.)
       if (conn > 2 * ic && conn >= 10 && (!worstPlace || conn - ic > worstPlace.conn - worstPlace.ic)) worstPlace = { net, conn, ic, cref, iref };
     }
+    // An array the lines run through (a USBLC6 with the connector on one side and the chip on the other) has them on two nets.
+    if (!both && near && chip && near.d > 2 * chip.d && near.d >= 12) worstPlace = { net: near.net, conn: near.d, ic: chip.d, cref: near.ref, iref: chip.ref };
     if (worstPlace) out.push({
       rule: 'esd', severity: 'warn',
       title: `${d.ref}: ${worstPlace.conn.toFixed(0)} mm from ${worstPlace.cref}, ${worstPlace.ic.toFixed(0)} mm from ${worstPlace.iref}`,
       detail: `On ${base(worstPlace.net)} the protection diode ${d.ref} (${d.value}) is closer to the part it protects, ${worstPlace.iref}, than to the connector the strike comes in on, ${worstPlace.cref}. The strike then reaches ${worstPlace.iref} through a shorter path than through ${d.ref}, and the long trace to the connector radiates onto its neighbours. TI's ESD layout guide: place the TVS as near the connector as design rules allow, with the protected IC much farther from it.`,
       nets: [worstPlace.net], at: d.pads[0].at,
     });
-    // The ground path.
+    // The ground path. A power TVS (SMBJ, P6KE) is there for load dumps and surges, which rise over microseconds: a nanohenry adds nothing to those.
+    const surge = /SM[ABCDF]J\d|SM[ABC]F?\d|P[46]KE|1\.5KE|SMDJ|SM8S|SM[56]S/i.test(d.value);
     const layer = d.side === 'B' ? b.copper[b.copper.length - 1] : b.copper[0];
     let gw: { nh: number; d: number; w: number; at: Pt } | null = null;
     for (const pad of d.pads.filter((q) => GND.test(base(q.net)))) {
@@ -1614,7 +1737,7 @@ export function esdPlacement(b: Board): Finding[] {
       if (!gw || l * r.d > gw.nh) gw = { nh: l * r.d, d: r.d, w: r.w, at: pad.at };
     }
     if (gw && gw.nh >= 1) out.push({
-      rule: 'esd', severity: b.stackupFrom === 'assumed' ? 'info' : 'warn',
+      rule: 'esd', severity: b.stackupFrom === 'assumed' || surge ? 'info' : 'warn',
       title: `${d.ref}: ${gw.d.toFixed(1)} mm of trace to its ground via (+${gw.nh.toFixed(1)} nH)`,
       detail: `${d.ref} (${d.value}) reaches ground through ${gw.d.toFixed(1)} mm of ${gw.w.toFixed(2)} mm trace on ${layer}, about ${gw.nh.toFixed(1)} nH. An IEC 61000-4-2 8 kV strike rises at about 30 A in 0.8 ns (TI), so that inductance adds about ${(gw.nh * 37.5).toFixed(0)} V to the diode's clamp voltage at the protected pin. Put a ground via at the diode's ground pad, or in it.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`,
       nets: [], layer, at: gw.at,
@@ -1678,13 +1801,20 @@ export function thermalVias(b: Board): Finding[] {
     // TI's array is about one via per square millimetre of pad; datasheet arrays rarely go past 4 × 4.
     const want = Math.min(16, Math.max(1, Math.floor(x1 - x0) * Math.floor(y1 - y0)));
     // A power part by its name, or a switching regulator by a switch node (SW, LX, PHASE) on an inductor.
-    const power = hot.test(`${p.value} ${p.lib}`) || p.pads.some((q) => q.net && onInductor.has(q.net) && /(^|[-_(])(SW|LX|PHASE)\d?([-_)]|$)/i.test(base(q.net)));
+    // A radio's or a microcontroller's small internal converter, a headphone amplifier or a battery monitor makes little heat. A transistor
+    // makes it where it switches, on an inductor or a motor phase: as a reverse-battery diode or a load switch it only carries current.
+    const cool = /RP2(040|35\d)|SX12\d\d|LR11\d\d|LLCC68|STM32|NRF5|CC1[23]\d\d|CC26\d\d|TPS6390\d|TPS6303\d|TPS6274\d|TPA613\d|BQ769\d\d/i.test(p.value)
+      || (/^Q\d/i.test(p.ref) && !p.pads.some((q) => q.net && (onInductor.has(q.net) || /(^|[-_/(])(SW|LX|PH|PHASE|MOT(OR)?|HB)(_?[A-Z0-9])?([-_)]|$)/i.test(base(q.net)))));
+    const power = !cool && (hot.test(`${p.value} ${p.lib}`) || p.pads.some((q) => q.net && onInductor.has(q.net) && /(^|[-_(])(SW|LX|PHASE)\d?([-_)]|$)/i.test(base(q.net))));
+    // Its own layer's copper takes the heat too when there is enough of it: a tab package's datasheet counts on 3 cm² or more.
+    const pool = Math.max(0, ...b.zones.filter((z) => z.net === net && z.layer === layer).flatMap((z) => z.polys.filter((poly) => inPolyFast({ x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, poly)).map((poly) => Math.abs(polyArea(poly)))));
+    const spread = pool >= (/TO-?2(52|63|20|68)|D2?PAK|SOT-?(223|89|127P706)/i.test(p.lib) ? 300 : 1000);
     const size = `${(x1 - x0).toFixed(1)} × ${(y1 - y0).toFixed(1)} mm`;
     const at = { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
     if (power && have < want / 2) out.push({
-      rule: 'thermal', severity: 'warn',
+      rule: 'thermal', severity: spread ? 'info' : 'warn',
       title: `${p.ref}: ${under} ${under === 1 ? 'via' : 'vias'} under its ${size} exposed pad`,
-      detail: `${p.ref} (${p.value}) sheds its heat through its exposed pad, and the pad reaches the inner and bottom copper only through vias. TI's QFN/SON attachment note puts thermal vias on a pitch of about 1.0 mm with 0.3 mm drills: about ${want} here${around ? `; the ${around} vias in the pour around the pad count for half` : ''}. With fewer the part runs hotter than its datasheet's thermal resistance, which assumes the full array.`,
+      detail: `${p.ref} (${p.value}) sheds its heat through its exposed pad, and the pad reaches the inner and bottom copper only through vias. TI's QFN/SON attachment note puts thermal vias on a pitch of about 1.0 mm with 0.3 mm drills: about ${want} here${around ? `; the ${around} vias in the pour around the pad count for half` : ''}. ${spread ? `The ${pool.toFixed(0)} mm² of copper around it on its own layer takes much of the heat; vias to the other side take more.` : "With fewer the part runs hotter than its datasheet's thermal resistance, which assumes the full array."}`,
       nets: [net], layer, at,
     });
     else if (!power && under === 0 && !around && epArea >= 4) out.push({
@@ -1861,21 +1991,19 @@ export function pairLength(b: Board, intent: Intent): Finding[] {
   const fcs = facesOf(b);
   const zMid = (l: string) => { const f = fcs[l]; return f ? (f.top + f.bottom) / 2 : 0; };
   const barrels = (net: string) => b.vias.filter((v) => v.net === net).reduce((m, v) => { const ls = viaLayers(b, v); return m + (ls.length >= 2 ? Math.abs(zMid(ls[ls.length - 1]) - zMid(ls[0])) : 0); }, 0);
-  const halves = (p: DiffPair): [number, number] => {
+  const halves = (p: DiffPair): [number, number, string?] => {
     const tp = total(p.p) + barrels(p.p), tn = total(p.n) + barrels(p.n);
     // Two pads each: one route, its copper. (The path search can cut across a tight serpentine.)
     if ((padCount.get(p.p) ?? 0) <= 2 && (padCount.get(p.n) ?? 0) <= 2) return [tp, tn];
-    const mp = laneLengths(b, p.p, quiet, true), mn = laneLengths(b, p.n, quiet, true);
-    const keys = [...mp.keys()].filter((k) => mn.has(k));
-    if (!keys.length) return [tp, tn];
-    const k = keys.sort((x, y) => mp.get(y)! + mn.get(y)! - mp.get(x)! - mn.get(x)!)[0];
-    const lp = mp.get(k)!, ln = mn.get(k)!;
-    return lp >= 0.5 * tp && ln >= 0.5 * tn ? [lp, ln] : [tp, tn];
+    const ends = [...oneSocket(laneLengths(b, p.p, quiet, true), laneLengths(b, p.n, quiet, true)).values()];
+    if (!ends.length) return [tp, tn];
+    const { lp, ln, how } = ends.sort((x, y) => y.lp + y.ln - x.lp - x.ln)[0]!;
+    return lp >= 0.5 * tp && ln >= 0.5 * tn ? [lp, ln, how] : [tp, tn];
   };
   for (const p of intent.pairs) {
     const lim = SKEW[p.role.kind];
     if (!lim) continue;
-    const [lp, ln] = halves(p);
+    const [lp, ln, how = ''] = halves(p);
     // A segment of a few millimetres (connector to ESD part, a capacitor's pads) is matched along the
     // whole path, not on its own: its pin-offset difference says nothing.
     if (lp < 5 || ln < 5) continue;
@@ -1891,7 +2019,7 @@ export function pairLength(b: Board, intent: Intent): Finding[] {
     out.push({
       rule: 'length', severity: sev,
       title: sev === 'pass' ? `${p.name}: halves matched within ${mm(d)} mm` : `${p.name}: halves differ by ${mm(d)} mm`,
-      detail: `${base(p.p)} runs ${lp.toFixed(2)} mm and ${base(p.n)} ${ln.toFixed(2)} mm, ${mm(d)} mm apart (about ${ps.toFixed(1)} ps). The limit for ${fullSpeed(p.role) ? 'USB 2.0 high speed' : p.role.label} is ${mm(lim.mm)} mm, from ${lim.from}.${sev === 'info' && fullSpeed(p.role) ? FS_NOTE : sev === 'info' ? ` That is ${(100 * ps / ui).toFixed(1)}% of a ${ui < 1000 ? ui.toFixed(0) : (ui / 1000).toFixed(2) + ' ns'}${ui < 1000 ? ' ps' : ''} bit at ${p.role.label}${/speed$/.test(p.role.label) ? '' : ' speeds'}, too little to move the eye: match it if it is easy, but it will not stop the link.` : sev === 'pass' ? '' : ` Lengthen ${base(longer === p.p ? p.n : p.p)} with a small serpentine near the end where the two halves part, so the difference does not travel along the pair.`}`,
+      detail: `${base(p.p)} runs ${lp.toFixed(2)} mm and ${base(p.n)} ${ln.toFixed(2)} mm${how}, ${mm(d)} mm apart (about ${ps.toFixed(1)} ps). The limit for ${fullSpeed(p.role) ? 'USB 2.0 high speed' : p.role.label} is ${mm(lim.mm)} mm, from ${lim.from}.${sev === 'info' && fullSpeed(p.role) ? FS_NOTE : sev === 'info' ? ` That is ${(100 * ps / ui).toFixed(1)}% of a ${ui < 1000 ? ui.toFixed(0) : (ui / 1000).toFixed(2) + ' ns'}${ui < 1000 ? ' ps' : ''} bit at ${p.role.label}${/speed$/.test(p.role.label) ? '' : ' speeds'}, too little to move the eye: match it if it is easy, but it will not stop the link.` : sev === 'pass' ? '' : ` Lengthen ${base(longer === p.p ? p.n : p.p)} with a small serpentine near the end where the two halves part, so the difference does not travel along the pair.`}`,
       nets: [p.p, p.n],
     });
   }
@@ -1899,6 +2027,26 @@ export function pairLength(b: Board, intent: Intent): Finding[] {
 }
 
 // ---------- rule 8: lane-to-lane skew inside a bus ----------
+
+/**
+ * Both halves of a pair between every two parts, with the two rows of a USB-C socket (ends J4.A and J4.B of laneLengths) as one
+ * end. The link from row to row adds to one half with the plug one way up and to the other half with it turned, and no
+ * serpentine takes both away: the mean of the rows is the difference one can. A link of 20 mm is no hop between two
+ * pads, though: then the worse way up counts. Where a row is found on one half only, the nearest row of each half.
+ */
+function oneSocket(mp: Map<string, number>, mn: Map<string, number>): Map<string, { lp: number; ln: number; how: string }> {
+  const out = new Map<string, { lp: number; ln: number; how: string }>();
+  const whole = (k: string) => k.replace(/\.[AB](?=\||$)/, ''), of = (m: Map<string, number>, w: string) => [...m].filter(([k]) => whole(k) === w);
+  for (const w of new Set([...mp.keys()].map(whole))) {
+    const ps = of(mp, w), ns = of(mn, w);
+    if (!ns.length) continue;
+    const rows = ps.filter(([k]) => mn.has(k)).map(([k, lp]) => ({ lp, ln: mn.get(k)! }));
+    if (rows.length < 2) { out.set(w, { lp: Math.min(...ps.map(([, v]) => v)), ln: Math.min(...ns.map(([, v]) => v)), how: '' }); continue; }
+    const [x, y] = rows.sort((r, q) => Math.abs(q.lp - q.ln) - Math.abs(r.lp - r.ln)) as [{ lp: number; ln: number }, { lp: number; ln: number }];
+    out.set(w, Math.abs(x.lp - x.ln - y.lp + y.ln) > 20 ? { ...x, how: ' with the plug the worse way up' } : { lp: (x.lp + y.lp) / 2, ln: (x.ln + y.ln) / 2, how: " (the mean of the socket's two rows)" });
+  }
+  return out;
+}
 
 /** Series parts a lane passes through: resistors, AC capacitors, ferrites, chokes, and arrays of them. */
 const SERIES = /^(R|RN|RA|RP|C|CN|L|FB|FL|CMC)\d/i;
@@ -1922,7 +2070,7 @@ export function laneLengths(b: Board, start: string, quiet: (n: string) => boole
     (adj.get(c) ?? adj.set(c, []).get(c)!).push([a, w]);
   };
   const key = (l: string, q: Pt) => `${l}|${Math.round(q.x * 1e3)}|${Math.round(q.y * 1e3)}`;
-  const ends: { node: string; ref: string }[] = [];
+  const ends: { node: string; ref: string; part: string }[] = [];
   const seen = new Set<string>([start]);
   const todo = [start];
   const parts = new Map(b.parts.map((p) => [p.ref, p]));
@@ -1963,8 +2111,9 @@ export function laneLengths(b: Board, start: string, quiet: (n: string) => boole
       b.vias.forEach((v, i) => { if (v.net === net && dist(v.at, pad.at) <= r + v.size / 2) for (const l of b.copper) if (on(l) && adj.has(`V${i}|${l}`)) edge(node, `V${i}|${l}`, dist(v.at, pad.at)); });
       // own: this net alone, every part on it an end, for the length of its own route between two parts;
       // a part the net passes through on two pads (flow-through ESD, a connector's paired pins) is not an end.
-      if (own) { if (p.pads.filter((x) => x.net === net).length === 1) ends.push({ node, ref: p.ref }); continue; }
-      if (!SERIES.test(p.ref)) { if (!SIDE(p)) ends.push({ node, ref: p.ref }); continue; }
+      // Of a USB-C socket's two rows of contacts, each is an end of its own: a plug uses one row.
+      if (own) { const row = /^([AB])[67]$/.exec(pad.num)?.[1]; if (row || p.pads.filter((x) => x.net === net).length === 1) ends.push({ node, ref: row ? `${p.ref}.${row}` : p.ref, part: p.ref }); continue; }
+      if (!SERIES.test(p.ref)) { if (!SIDE(p)) ends.push({ node, ref: p.ref, part: p.ref }); continue; }
       // Across the part to the pad on the far side: the other pad of a two-pad part; on an array or a
       // choke, the far pad of the same polarity, or the mirror-numbered one (1 to 8, 2 to 7) if that is unclear.
       const others = p.pads.filter((o) => o !== pad && o.net && o.net !== net && !quiet(o.net));
@@ -1992,7 +2141,7 @@ export function laneLengths(b: Board, start: string, quiet: (n: string) => boole
       for (const [w, c] of adj.get(u) ?? []) if (du + c < (d.get(w) ?? Infinity)) d.set(w, du + c);
     }
     for (const t of ends) {
-      if (t.ref === s.ref || !d.has(t.node)) continue;
+      if (t.part === s.part || !d.has(t.node)) continue;
       const k = [s.ref, t.ref].sort().join('|');
       out.set(k, Math.min(out.get(k) ?? Infinity, d.get(t.node)!));
     }
@@ -2160,7 +2309,7 @@ export function acCaps(b: Board, intent: Intent): Finding[] {
   const routed = (net: string) => b.tracks.filter((t) => t.net === net).reduce((s, t) => s + trackLength(t), 0);
   const seen = new Set<string>();
   // Sidebands (DisplayPort AUX, USB-C SBU) are slow, whatever their connector.
-  for (const pair of intent.pairs.filter((p) => p.role.rate >= 1e9 && !/(^|[^A-Z])(AUX|SBU)/i.test(base(p.p)))) {
+  for (const pair of intent.pairs.filter((p) => p.role.rate >= 1e9 && !guessed(p) && !/(^|[^A-Z])(AUX|SBU)/i.test(base(p.p)))) {
     const cp = series(pair.p), cn = series(pair.n);
     if (!cp.length || !cn.length) continue;
     // One cap per half; a pair is checked once though both its sides' nets are pairs of their own.
@@ -2442,7 +2591,8 @@ export function crosstalk(b: Board, intent: Intent): Finding[] {
     }
     if (!worst || worst.next < 0.03) { out.push({ rule: 'crosstalk', severity: 'pass', title: `${pair.name}: no signal close beside it`, detail: worst ? `The closest neighbour, ${label(worst.id)}, adds about ${(worst.next * 100).toFixed(1)}% ${worst.far ? 'far' : 'near'}-end crosstalk.` : 'No other signal runs beside it within six times its height above the plane.', nets: [pair.p, pair.n] }); continue; }
     const pct = (worst.next * 100).toFixed(1);
-    const sev: Severity = b.stackupFrom === 'assumed' ? 'info' : worst.next >= 0.06 && pair.role.rate >= 2.5e9 && pair.role.kind !== 'pair' ? 'fail' : 'warn';
+    // Far-end crosstalk is a fix from 12%: Raspberry Pi's own CM4 IO board, whose HDMI works, runs its pairs at 7 to 8%.
+    const sev: Severity = b.stackupFrom === 'assumed' ? 'info' : worst.next >= (worst.far ? 0.12 : 0.06) && pair.role.rate >= 2.5e9 && pair.role.kind !== 'pair' ? 'fail' : 'warn';
     out.push({ rule: 'crosstalk', severity: sev, title: `${pair.name}: ${label(worst.id)} runs ${worst.d.toFixed(2)} mm beside it`, detail: `On ${worst.layer}, ${label(worst.id)} runs beside it for ${worst.len.toFixed(1)} mm, ${worst.d.toFixed(2)} mm from its edge, close against the height to the plane. That couples about ${pct}% of its edges into the pair as ${worst.far ? 'far-end crosstalk, which grows with the length run together on an outer layer, where the trace sits under air and mask' : 'near-end crosstalk'} (above about 3% eats into the eye). Move it away to about three times the height to the plane, or put a ground pour with vias between them.${b.stackupFrom === 'assumed' ? ' The file has no stackup of its own, so the height to the plane is assumed.' : ''}`, nets: [pair.p, pair.n], layer: worst.layer, at: worst.at });
   }
   return out;
@@ -2540,6 +2690,43 @@ export function groupSingles(fs: Finding[], intent: Intent): Finding[] {
   return [...fs.filter((f) => !drop.has(f)), ...add];
 }
 
+/**
+ * Parts marked "do not populate" are options: the pads are there, the part is not. One of them can neither
+ * cause a mistake (two 0 Ω links that would cross SDA and SCL) nor be the wrong part (a crystal nobody fits).
+ * What is only true with them fitted becomes a note. What only shows once they are gone is not told: a
+ * pull-up left off was left off on purpose.
+ */
+export function unlessUnfitted(all: Finding[], fitted: Finding[]): Finding[] {
+  const titles = new Set(fitted.map((f) => f.title));
+  return all.map((f) => {
+    if ((f.severity !== 'fail' && f.severity !== 'warn') || titles.has(f.title)) return f;
+    // The same finding with another number or another part in it: the nearest capacitor is the unfitted one.
+    const same = fitted.find((g) => g.rule === f.rule && (g.severity === 'fail' || g.severity === 'warn') && g.title.split(':')[0] === f.title.split(':')[0] && g.nets.join() === f.nets.join());
+    if (same) return f;
+    return { ...f, severity: 'info' as const, detail: `Only if the parts marked "do not populate" are fitted: ${f.detail}` };
+  });
+}
+
 export function checkBoard(b: Board, intent: Intent): Finding[] {
-  return groupSingles([...pairImpedance(b, intent), ...singleImpedance(b, intent), ...insertionLoss(b, intent), ...viaStubs(b, intent), ...returnVias(b, intent), ...planeGaps(b, intent), ...pairCoupling(b, intent), ...crosstalk(b, intent), ...broadside(b, intent), ...pairLength(b, intent), ...laneSkew(b, intent), ...acCaps(b, intent), ...decoupling(b, intent), ...capMounting(b, intent), ...railPlanes(b), ...planeEdge(b, intent), ...pourStitching(b), ...esdPlacement(b), ...thermalVias(b), ...ddrMatching(b, intent), ...usbC(b), ...crystals(b), ...antennas(b), ...regulators(b), ...mcuPins(b), ...programming(b), ...strapping(b), ...basics(b), ...capRatings(b), ...feedbackDividers(b), ...mainsSpacing(b), ...traceCurrent(b), ...traceWidths(b, intent, b.widths), ...wiring(b), ...values(b), ...fabLimits(b), ...protection(b), ...ioLevels(b)], intent);
+  // Copper rules see every pad. Circuit rules hold only for the parts that will be on the board.
+  const fitted = b.parts.some((p) => p.dnp) ? { ...b, parts: b.parts.filter((p) => !p.dnp) } : null;
+  const fit = (rule: (x: Board) => Finding[]) => guard(() => (fitted ? unlessUnfitted(rule(b), rule(fitted)) : rule(b)));
+  const once = new Set<string>();
+  const first = (f: Finding) => { const k = `${f.severity}|${f.title}|${f.detail}|${f.at?.x},${f.at?.y}`; return !once.has(k) && !!once.add(k); };
+  // One mistake seen by two rules is one finding: an enable ("EN is not connected", "EN left floating"), and the
+  // pad under a chip ("exposed pad not connected", "power pin GND is not connected", at the same spot).
+  const openPin = (fs: Finding[]) => {
+    const said = new Set(fs.flatMap((f) => (/ is not connected$/.test(f.title) ? [f.title.replace(/ is not connected$/, '')] : [])));
+    const who = (f: Finding) => `${f.severity}|${f.title.split(': ')[0]}`;
+    const pads = new Set(fs.filter((f) => /: exposed pad not connected$/.test(f.title)).map(who));
+    // A regulator with nothing on its input or output, said by the check that reads its pins and by the one that reads its nets.
+    const bare = new Set(fs.flatMap((f) => (/: no (input|output) capacitor on /.test(f.title) ? [f.title.replace(/: no (input|output) capacitor on /, ': no capacitor on ')] : [])));
+    const padded = new Set<string>();
+    // A diode or transistor the wrong way round, said by the check that goes by supply names and by the one that goes by what is beside it.
+    const turned = new Map<string, Finding>();
+    for (const f of fs) { const ref = f.rule === 'wiring' && /reversed|source and drain|one-way TVS with its band|: cathode on /.test(f.title) ? f.title.split(/[ :]/)[0]! : ''; if (ref && !turned.has(ref)) turned.set(ref, f); }
+    const twice = (f: Finding) => f.rule === 'wiring' && /reversed|source and drain swapped$/.test(f.title) && (turned.get(f.title.split(/[ :]/)[0]!) ?? f) !== f;
+    return fs.filter((f) => !twice(f) && !(/: exposed pad not connected$/.test(f.title) && (padded.has(f.title) || !padded.add(f.title))) && !bare.has(f.title) && !(/ left floating$/.test(f.title) && said.has(f.title.replace(/ left floating$/, ''))) && !(/: power pin \S+ is not connected$/.test(f.title) && pads.has(who(f))));
+  };
+  return weighDoubt(b, groupSingles(openPin(unlessReordered([...guard(() => copperOpen(b)), ...fit(supplyOnSignal), ...fit(nanoAnalogOnly), ...fit(overLimit), ...fit(gateLimit), ...guard(() => pairImpedance(b, intent)), ...guard(() => singleImpedance(b, intent)), ...guard(() => insertionLoss(b, intent)), ...guard(() => viaStubs(b, intent)), ...guard(() => returnVias(b, intent)), ...guard(() => planeGaps(b, intent)), ...guard(() => pairCoupling(b, intent)), ...guard(() => crosstalk(b, intent)), ...guard(() => broadside(b, intent)), ...guard(() => pairLength(b, intent)), ...guard(() => laneSkew(b, intent)), ...fit((x) => acCaps(x, intent)), ...fit((x) => decoupling(x, intent)), ...fit((x) => capMounting(x, intent)), ...guard(() => railPlanes(b)), ...guard(() => planeEdge(b, intent)), ...guard(() => pourStitching(b)), ...fit(esdPlacement), ...guard(() => thermalVias(b)), ...guard(() => ddrMatching(b, intent)), ...fit(usbC), ...fit(crystals), ...guard(() => antennas(b)), ...fit(regulators), ...fit(mcuPins), ...fit(programming), ...fit(strapping), ...fit(basics), ...fit(capRatings), ...fit(feedbackDividers), ...guard(() => mainsSpacing(b)), ...fit(traceCurrent), ...guard(() => traceWidths(b, intent, b.widths)), ...fit(wiring), ...fit(values), ...guard(() => fabLimits(b)), ...fit(protection), ...fit(ioLevels), ...fit(feeds), ...fit(vcaps), ...fit(opamps), ...fit(ownCaps), ...fit(sameAddress), ...fit(deadPullups), ...fit(openEnds), ...fit(autoReset), ...fit(partNumbers), ...fit(orderedAs), ...fit(packages), ...guard(() => connectorEdges(b)), ...fit(modules), ...fit(crossed), ...fit(levels), ...fit(sharedLines), ...fit(families), ...fit(radio), ...fit(silent), ...fit(backwards), ...fit(pinOrder)].filter(first))), intent));
 }

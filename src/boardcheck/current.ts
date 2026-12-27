@@ -30,6 +30,8 @@ export function traceCurrent(b: Board): Finding[] {
   const out: Finding[] = [];
   const cu = (layer: string) => (b.stackup.find((l) => l.kind === 'copper' && l.name === layer)?.t ?? 35e-6) * 1e3;
   const amps = new Map<string, { a: number; fuse: Part; why?: string }>();
+  // Rows of the same trace behind the same fuse (a battery pack's balance taps) are one mistake: one finding, naming them all.
+  const rows = new Map<string, { f: Finding; net: string; fuse: string }[]>();
   // A USB PD sink asks the charger for up to 3 A (5 A with an e-marked cable): the VBUS from its
   // connector, linked to it through the CC lines, carries that.
   for (const s of b.parts.filter((p) => PD_SINK.test(`${p.value} ${p.lib}`))) {
@@ -59,12 +61,22 @@ export function traceCurrent(b: Board): Finding[] {
     const dT = rise(t);
     const need = ipcWidth(a, cu(t.layer), 10);
     const oz = cu(t.layer) / 0.035;
-    out.push({
+    const f: Finding = {
       rule: 'current', severity: dT > 60 ? 'fail' : 'warn',
       title: why ? `${base(net)}: ${t.w} mm trace for ${fmt(a)} of USB PD` : `${base(net)}: ${t.w} mm trace for the ${fmt(a)} ${fuse.ref} lets through`,
-      detail: `${base(net)} ${why ? `carries ${why}, from ${fuse.ref},` : `is on fuse ${fuse.ref} (${fuse.value}), which carries ${fmt(a)} for as long as you like,`} and runs ${t.w} mm wide on ${t.layer} (${oz >= 0.95 && oz <= 1.05 ? '1 oz' : `${(cu(t.layer) * 1e3).toFixed(0)} µm`} copper). At ${fmt(a)} that trace runs about ${dT > 100 ? 'over 100' : Math.round(dT)} °C above the board (IPC-2221)${dT > 60 ? `, enough to lift it or brown the board${why ? '' : ' before the fuse opens'}` : ''}. For a 10 °C rise make it ${need.toFixed(2)} mm, or pour it.`,
+      detail: `${base(net)} ${why ? `carries ${why}, from ${fuse.ref},` : `is on fuse ${fuse.ref} (${fuse.value}), which carries ${fmt(a)} for as long as you like,`} and runs ${t.w} mm wide on ${t.layer} (${oz >= 0.95 && oz <= 1.05 ? '1 oz' : `${(cu(t.layer) * 1e3).toFixed(0)} µm`} copper). At ${fmt(a)} that trace runs ${dT > 100 ? 'over 100' : `about ${Math.round(dT)}`} °C above the board (IPC-2221)${dT > 60 ? `, enough to lift it or brown the board${why ? '' : ' before the fuse opens'}` : ''}. For a 10 °C rise make it ${need.toFixed(2)} mm, or pour it.`,
       nets: [net], at: { x: (t.a.x + t.b.x) / 2, y: (t.a.y + t.b.y) / 2 },
-    });
+    };
+    const key = `${base(net).replace(/\d+/g, '#')}|${why ?? fuse.value}|${a}|${t.w}|${f.severity}`;
+    rows.set(key, [...(rows.get(key) ?? []), { f, net, fuse: fuse.ref }]);
+  }
+  const byNum = (x: string, y: string) => x.localeCompare(y, undefined, { numeric: true });
+  for (const row of rows.values()) {
+    if (row.length < 3) { out.push(...row.map((r) => r.f)); continue; }
+    const nets = row.map((r) => base(r.net)).sort(byNum), fuses = [...new Set(row.map((r) => r.fuse))].sort(byNum);
+    const { f, net, fuse } = row[0], to = (xs: string[]) => (xs.length > 1 ? `${xs[0]} to ${xs[xs.length - 1]}` : xs[0]);
+    const title = f.title.slice(base(net).length).replace(' mm trace ', ' mm traces ').replace(`${fuse} lets`, `${to(fuses)} ${fuses.length > 1 ? 'let' : 'lets'}`);
+    out.push({ ...f, title: `${to(nets)}${title}`, detail: `${row.length} nets alike: ${nets.join(', ')}. ${f.detail}`, nets: row.map((r) => r.net) });
   }
   return out;
 }

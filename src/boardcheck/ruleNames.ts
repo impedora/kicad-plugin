@@ -15,6 +15,7 @@ export const RULES: { id: string; name: string; none: string }[] = [
   { id: 'current', name: 'Trace current', none: 'No trace on a fused net is too thin for the fuse rating (of the fuses whose value gives one).' },
   { id: 'width', name: 'Trace widths', none: 'No power trace or pair runs thinner than its netclass, and no supply necks down between its source and its loads.' },
   { id: 'ratings', name: 'Capacitor ratings', none: 'No capacitor says a rating below the voltage across it (of those that state one).' },
+  { id: 'partno', name: 'Part numbers', none: 'No part has the part number of another value, another part or another package (where the number says it).' },
   { id: 'mcu', name: 'Chip pins', none: 'Every power pin is connected, and no STM32 or ESP32 boot pin was found to check.' },
   { id: 'impedance', name: 'Impedance', none: 'No coupled pairs or single-ended fast nets to solve.' },
   { id: 'loss', name: 'Insertion loss', none: 'No PCIe (8 GT/s and up) or USB 3 pairs to measure.' },

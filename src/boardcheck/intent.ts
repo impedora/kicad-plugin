@@ -3,8 +3,8 @@
  * impedance they need. The user confirms or changes every guess on the Board check page; nothing here
  * is final.
  */
-import type { Board } from './board';
-import { farads } from './design';
+import type { Board, Part } from './board';
+import { farads, pinNames } from './design';
 
 export type Kind = 'usb2' | 'usb3' | 'ethernet' | 'pcie' | 'sata' | 'hdmi' | 'dp' | 'lvds' | 'mipi' | 'pair' | 'rf' | 'ddr' | 'se';
 export interface Role {
@@ -54,8 +54,10 @@ export function withGeneration(r: Role, name: string): Role {
   return gen === 3 ? r : { ...r, label: `PCIe Gen ${gen}`, rate };
 }
 
+/** KiCad's subscript and superscript markup, read as plain text: "3.3V_{QWIIC}" → "3.3V_QWIIC", "V_{DD}" → "VDD". */
+const plainText = (n: string) => (n.includes('{') ? n.replace(/(^|[^A-Za-z0-9])V_\{((?:DD|CC|SS|EE|BUS|BATT?|IN|OUT|SYS|REF)[^{}]*)\}/gi, (m, a: string, x: string) => (/^SSD/i.test(x) ? m : `${a}V${x}`)).replace(/[_^]\{([^{}]*)\}/g, '_$1') : n);
 /** The last part of a hierarchical KiCad net name, upper case: "/USB/USB_D+" → "USB_D+". */
-export const base = (net: string) => net.slice(net.lastIndexOf('/') + 1).toUpperCase();
+export const base = (net: string) => plainText(net.slice(net.lastIndexOf('/') + 1)).toUpperCase();
 
 // Suffix pairs, longest first: D+/D-, DP/DM, _P/_N, +/-, P/N after a digit or underscore.
 const SUFFIX: [RegExp, string, string][] = [
@@ -76,6 +78,8 @@ function kindOf(stem: string, path: string, plusMinus: string): Kind {
   // TX and RX lanes on a USB sheet or connector are SuperSpeed (USB-C names them TX1, RX2…), not Ethernet or USB 2.0.
   const lane = /(^|[^A-Z])(SS)?(TX|RX)\d?([^A-Z]|$)/.test(st) && !/ETH|MDI|RJ45|TRD/.test(st);
   if (lane && /USB/.test(pa) && (own === 'ethernet' || own === null)) return 'usb3';
+  // A USB 3 port's D+ and D− (USB3A_DP, USB3_2_D_P) are its USB 2.0 pair; the 5 Gb/s lanes are named SS, TX or RX.
+  if (own === 'usb3' && !/SS|TX|RX/.test(st) && (/^D[+P]$/.test(plusMinus) || /(^|[^A-Z])D$/.test(st))) return 'usb2';
   return own ?? sheet ?? (plusMinus === 'D+' || plusMinus === 'DP' ? 'usb2' : 'pair');
 }
 function kindIn(s: string, plusMinus: string): Kind | null {
@@ -160,17 +164,29 @@ export function guessIntent(b: Board): Intent {
   // A pair named like a power or analog terminal (B+/B− of a battery, Vin± of an ADC, OUT± of an amplifier,
   // a motor's or a speaker's ±) that nothing marks as a link (no interface in its name, no RJ45, USB or
   // HDMI connector on it) is not a controlled-impedance pair. A bare A±/B±/C±/D± on an RJ45 stays Ethernet.
-  const TERMINAL = /^(B|BT|BAT|BATT|BATTERY|CELL|V|VI|VO|VIN|VOUT|VBAT|IN|OUT|INPUT|OUTPUT|PWR|POWER|SUPPLY|DC|AC|PV|SOLAR|CHG|CHARGE|LOAD|SPK|SPEAKER|LS|HP|MIC|LINE|AUDIO|MOT|MOTOR|M\d?|LED|PELTIER|HEAT|HEATER|COIL|SOLENOID|BUZ|BUZZER|PIEZO|NTC|TEMP|THERM|TC|RTD|SG|BRIDGE)\d{0,2}$/;
-  for (let i = pairs.length - 1; i >= 0; i--) if (pairs[i].role.kind === 'pair' && TERMINAL.test(base(pairs[i].p).toUpperCase().replace(/(\+|P|_P|DP)$/, ''))) pairs.splice(i, 1);
+  const TERMINAL = /^(B|BT|BAT|BATT|BATTERY|PACK|CELL|V|VC|VI|VO|VIN|VOUT|VBAT|IN|OUT|INPUT|OUTPUT|PWR|POWER|SUPPLY|DC|AC|PV|SOLAR|CHG|CHARGE|LOAD|SPK|SPEAKER|LS|HP|EAR|EARPIECE|RCV|RECEIVER|MIC|LINE|AUDIO|MOT|MOTOR|M\d?|LED|PELTIER|HEAT|HEATER|COIL|SOLENOID|BUZ|BUZZER|PIEZO|NTC|TEMP|THERM|TC|RTD|SG|BRIDGE)\d{0,2}$|^(MOT|MOTOR|COIL|WINDING)_?[A-D]\d?$/;
+  // The same by its last word, for a name with a prefix (GRAD_COIL, MP0_C1 and MP0_V for a MAX232's charge-pump
+  // capacitor and output, button_vol, SPEAKER_L), and with a number after an underscore (MOT_3). Not IN or OUT
+  // alone, which an LVDS_OUT± or CLK_IN± pair ends in too.
+  const TAIL = /^(MOT|MOTOR|COIL|WINDING|SPK|SPEAKER|HP|EAR|EARPIECE|MIC|LINE|AUDIO|LED|PELTIER|HEAT|HEATER|SOLENOID|BUZ|BUZZER|PIEZO|BTN|BUTTON|MICBUTTON|VOL|VOLUME|LFO|RAIL|VRAIL|BAT|BATT|V|VC|VIN|VOUT|PWR|POWER)\d{0,2}[LRAB]?$|^C[1-4]$/;
+  const terminal = (n: string) => {
+    const s = base(n).toUpperCase().replace(/(\+|P|_P|DP)$/, ''), t = s.replace(/_(\d+|[LR])$/, '$1');
+    return TERMINAL.test(s) || TERMINAL.test(t) || TAIL.test(t.split(/[_ ]/).pop()!);
+  };
+  // The two ends of one part, named after it (D1_+ and D1_- on D1, the LED of a vactrol), are no pair either.
+  const ends = (pr: DiffPair) => { const s = base(pr.p).toUpperCase().replace(/[_-]?(\+|P|A)$/, ''); return b.parts.some((p) => p.ref.toUpperCase() === s && p.pads.some((q) => q.net === pr.p) && p.pads.some((q) => q.net === pr.n)); };
+  for (let i = pairs.length - 1; i >= 0; i--) if (pairs[i].role.kind === 'pair' && (terminal(pairs[i].p) || ends(pairs[i]))) pairs.splice(i, 1);
   // Two nets joined by a current-sense shunt (a few milliohms between them) are a power path with its
   // sense points, not a signal pair: a motor driver's A_P/A_N phase nets, say.
   const shunt = (v: string) => {
+    // The resistance first, its tolerance and power after a slash or a space: "20m / 1% / 1W".
+    v = v.trim().split(/\s*[/,]\s*|\s+(?=\d+(\.\d+)?\s*(%|W)|0\d{3}|1206|2512)/)[0];
     const m = v.replace(/\s/g, '').match(/^(\d+(?:\.\d+)?)(m)?(?:Ω|R|OHMS?)?$/i) ?? v.match(/^R(\d+)$/i);
     if (!m) return false;
     const ohms = v.match(/^R\d+$/i) ? Number('0.' + m[1]) : Number(m[1]) * (m[2] ? 1e-3 : 1);
     return ohms > 0 && ohms <= 0.1;
   };
-  const shunted = new Set(b.parts.filter((p) => /^R\d+/.test(p.ref) && p.pads.length === 2 && shunt(p.value)).map((p) => p.pads.map((q) => q.net).sort().join('|')));
+  const shunted = new Set(b.parts.filter((p) => /^R\d+/.test(p.ref) && p.pads.length >= 2 && new Set(p.pads.map((q) => q.net).filter(Boolean)).size === 2 && shunt(p.value)).map((p) => [...new Set(p.pads.map((q) => q.net).filter(Boolean))].sort().join('|')));
   for (let i = pairs.length - 1; i >= 0; i--) if (shunted.has([pairs[i].p, pairs[i].n].sort().join('|'))) pairs.splice(i, 1);
   // A microfarad capacitor on either half (a supply's bulk capacitor, an audio coupling or output capacitor)
   // marks a pair that carries DC or audio: a ± supply (VRAW_P/N), a balanced line or a headphone output. A fast
@@ -181,7 +197,7 @@ export function guessIntent(b: Board): Intent {
   // ATmega32U4, CH340 and the like, or a dev board built on one (Pi Pico, Pro Micro). Its edges take 4 ns
   // or more, so impedance and matching hardly matter on board-length runs. A high-speed hub, PHY or
   // module on the same pair keeps it at 480 Mb/s.
-  const FS = /RP2040|RP2350|RPI_PICO|(^|[^A-Z])PICO([^A-Z]|$)|PRO_?MICRO|ELITE-?C|NICE.?NANO|XIAO|ATMEGA\d*U\d|AT90USB|ATSAMD|ATSAML2|SAMD\d\d|STM32(F0|F1|F3|F4|L0|L1|L4|L5|G0|G4|C0|U0|WB)|GD32F[13]|CH32V[0-2]|CH55\d|CH34[01]|CH910\d|CP210\d|CP2112|FT23[01]X|FT232R|FT230X|PCM27\d\d|PCM29\d\d|MCP22\d\d|NRF52|ESP32-?S[23]|ESP32-?C[36]|EFM8UB|PIC18F|PIC32MX|LPC11U|LPC13|MK20|MKL2/;
+  const FS = /RP2040|RP2350|RPI_PICO|(^|[^A-Z])PICO([^A-Z]|$)|PRO_?MICRO|ELITE-?C|NICE.?NANO|XIAO|ATMEGA\d|ATTINY\d|AT90USB|ATSAMD|ATSAML2|SAMD\d\d|STM32(F0|F1|F3|F4|L0|L1|L4|L5|G0|G4|C0|C5|H5|U0|U3|U5[3478]|WB)|GD32F[13]|CH32V[0-2]|CH55\d|CH34[01]|CH910\d|CP210\d|CP2112|FT23[01]X|FT232R|FT230X|PCM27\d\d|PCM29\d\d|MCP22\d\d|NRF52|ESP32-?S[23]|ESP32-?C[36]|EFM8UB|PIC18F|PIC32MX|LPC11U|LPC13|MK20|MKL2/;
   // Slots and module sockets that carry high-speed USB (M.2, mini PCIe, SoM and SODIMM connectors).
   const HOST = /M\.2|NGFF|MINI.?PCIE|MPCIE|SODIMM|DIMM|(^|[^A-Z])SOM([^A-Z]|$)|JETSON|SMARC|QSEVEN|COM.?EXPRESS|USB3|SUPERSPEED/;
   const HS = /USB33\d\d|ULPI|USB25\d\d|USB24\d\d|FE1\.1|GL85\d|TUSB|CYUSB|FX3|FT2232H|FT232H|FT4232H|CM4|CM5|COMPUTE.?MODULE|USB5\d{3}|USB7\d{3}|SL2\.1|CH33[45]|VL8\d\d|ASM\d{4}|JMS\d+|RTL8\d{3}|LAN78|LAN95|AX88/;
@@ -194,15 +210,46 @@ export function guessIntent(b: Board): Intent {
     const on = b.parts.filter((p) => p.pads.length >= 6 && p.pads.some((q) => nets.has(q.net))).map((p) => `${p.lib} ${p.value}`.toUpperCase());
     // When only the connector and ESD part sit on the pair (the chip is a header or board-to-board
     // connector away), the board decides: a full-speed chip on it and nothing high-speed anywhere.
-    const fs = on.some((x) => FS.test(x)) ? !on.some((x) => HS.test(x)) : !on.some((x) => HS.test(x)) && boardFs;
+    // An STM32F2, F4, F7 or H7 has its full-speed port on PA11 and PA12 (its high-speed one is on PB14 and PB15, or needs a PHY).
+    const otgFs = b.parts.some((p) => /STM32(F2|F4|F7|H7[2-5])/i.test(`${p.lib} ${p.value}`) && p.pads.some((q) => nets.has(q.net) && pinNames(q).some((t) => /^PA1[12]$/.test(t))));
+    const fs = otgFs || on.some((x) => FS.test(x)) ? !on.some((x) => HS.test(x)) : !on.some((x) => HS.test(x)) && boardFs;
     if (fs) pr.role = { ...pr.role, label: 'USB 2.0 full speed', rate: 12e6 };
   }
   // Remote-sense and feedback pairs (5V_SEN±, VSENSE_P/N, ISNS±) carry DC to a regulator, not a signal.
   const sense = (n: string) => /(^|[^A-Z])(SEN|SENSE|VSENSE|ISENSE|SNS|ISNS|VSNS|FB|KELVIN)([^A-Z]|$)/.test(base(n).toUpperCase());
   for (let i = pairs.length - 1; i >= 0; i--) if (sense(pairs[i].p)) pairs.splice(i, 1);
-  // RF lines by name; switch controls, enables and bias feeds that share the prefix are not lines.
-  const rfCtl = /(^|[^A-Z])(EN|ENABLE|SW|SEL|CTRL|CTL|V\d?|VCC|VDD|PWR|ON|OFF|LED|RST|RESET|IRQ|INT|DET|BIAS|GPIO|SHDN|PA_?EN|LNA_?EN|TX_?EN|RX_?EN)\d*([^A-Z]|$)/;
-  const singles = b.nets.filter((n) => !used.has(n) && /(^|[^A-Z])(RF|ANT|ANTENNA)([^A-Z]|$)/.test(base(n)) && !/RFU/.test(base(n)) && !rfCtl.test(base(n).toUpperCase())).map((net) => ({ net, role: role('rf') }));
+  // RF lines by name; switch controls, enables, bias feeds and a radio module's SPI lines (RF_CS, RF_CE of an
+  // nRF24) that share the prefix are not lines.
+  const rfCtl = /(^|[^A-Z])(EN|ENABLE|SW|SEL|CTRL|CTL|V\d?|VCC|VDD|PWR|ON|OFF|LED|N?RSTN?|N?RESETN?|TXD|RXD|BOOT|IRQ|INT|DET|BIAS|GPIO|SHDN|PA_?EN|LNA_?EN|TX_?EN|RX_?EN|CS|CSN|NCS|CE|NSS|SS|SCK|SCLK|MOSI|MISO|SDI|SDO|BUSY|DIO|GDO|SDA|SCL|DIS|DISABLE|DISARM|ARM|PANIC|ALARM|KEY|BTN|BUTTON|TRIG|LOCK|UNLOCK|DATA|DAT|DOUT|DIN|VT|D|POWER|PWR|VCC|VDD|SIGNAL|SIG|MODE|SHIFTED|SHIFT|LS)\d*([^A-Z]|$)/;
+  // RF as a robot's right-front wheel (M_RF_PWM, ENC_RF beside M_LF_PWM, ENC_LR): the same name with LF, LR or RR is on the board too.
+  const baseNames = new Set(b.nets.map((n) => base(n).toUpperCase()));
+  const wheel = (n: string) => /(^|[^A-Z])RF([^A-Z]|$)/.test(base(n).toUpperCase()) && ['LF', 'LR', 'RR'].some((w) => baseNames.has(base(n).toUpperCase().replace(/(^|[^A-Z])RF([^A-Z]|$)/, `$1${w}$2`)));
+  // An RF line with no radio near it, only connectors, relays, switches and protection (an HF antenna switch): it may carry
+  // a few MHz, where a 50 Ω mismatch or a gap under 200 mm of trace means little. Judged at HF, not 2.4 GHz.
+  const box = (p: Part) => /^(J|P|CN|CON|X|K|RL|RLY|SW|S|BNC|SMA|D|GDT)\d/i.test(p.ref) || /Connector|Relay|Coax|SMA|BNC|U\.?FL|IPEX|Switch|GDT|Gas|Spark|Arrester/i.test(p.lib ?? '');
+  const radioNear = (net: string) => {
+    let front = new Set([net]);
+    const seen = new Set([net]);
+    for (let k = 0; k < 3; k++) {
+      const next = new Set<string>();
+      for (const p of b.parts.filter((x) => x.pads.some((q) => front.has(q.net)))) {
+        const ns = [...new Set(p.pads.map((q) => q.net).filter((m) => m && !/^unconnected-/i.test(m)))];
+        // A transistor counts only as an RF one (BFP420, MMBTH10), not a bias supply's MOSFET.
+        if (ns.length > 2 && !box(p) && !/^(E|AE|ANT)\d/i.test(p.ref) && !/Antenna|Antena/i.test(p.lib ?? '') && (!/^(Q|T|VT)\d/i.test(p.ref) || /BF[PRQUG]\d|MMBTH|ATF|SAV|BFU|2SC3356|NE\d{3}|(^|[^A-Z])RF/i.test(p.value))) return true;
+        // Through a chip antenna's feed and tune pads (E301: ANT_T1, ANT_T2, RF_CHIP) to the radio.
+        if ((ns.length === 2 || /^(E|AE|ANT)\d/i.test(p.ref) || /Antenna|Antena/i.test(p.lib ?? '')) && !box(p)) for (const m of ns) if (!seen.has(m) && !/GND/i.test(base(m))) { seen.add(m); next.add(m); }
+      }
+      front = next;
+    }
+    return false;
+  };
+  // Rf the feedback resistor (RF_100M on its 100 MΩ), and an LED's net (ANT_R, the red one in a drawn antenna).
+  // A line on a microcontroller's port pin (RA5, PB3, GPIO12) is logic, whatever its name: RF_IR, a radio's interrupt.
+  const portPin = (n: string) => b.parts.some((p) => p.pads.length >= 6 && !/^(J|P|CN|CON|X|TP)\d/i.test(p.ref) && p.pads.some((q) => q.net === n && pinNames(q).some((t) => /^(P[A-K]\d{1,2}|R[A-EGH]\d|GPIO_?\d+|IO\d+|P\d[._]\d{1,2})$/.test(t) || (/^RF\d$/.test(t) && /PIC/i.test(p.value)))));
+  // An inductor of 1 µH or more on the line: a transmitter for a few MHz (an 80 m beacon), not a 50 Ω microwave line.
+  const hf = (n: string) => b.parts.some((p) => /^L\d/i.test(p.ref) && p.pads.some((q) => q.net === n) && /^\s*([1-9]\d*(\.\d+)?)\s*(u|µ|μ)H?\b/i.test(p.value));
+  const notRadio = (n: string) => portPin(n) || b.parts.some((p) => p.pads.some((q) => q.net === n) && ((/^R\d/.test(p.ref) && /^RF_?\d+[KM]$/.test(base(n)) && base(n).replace(/^RF_?/, '') === p.value.toUpperCase().replace(/\s|Ω|OHMS?/g, '')) || /^LED\d/i.test(p.ref) || (/^D\d/i.test(p.ref) && /LED/i.test(`${p.lib} ${p.value}`))));
+  const singles = b.nets.filter((n) => !used.has(n) && /(^|[^A-Z])(RF|ANT|ANTENNA)([^A-Z]|$)/.test(base(n)) && !/RFU/.test(base(n)) && !rfCtl.test(base(n).toUpperCase()) && !wheel(n) && !notRadio(n)).map((net) => ({ net, role: !hf(net) && radioNear(net) || !b.parts.some((p) => p.pads.some((q) => q.net === net)) ? role('rf') : { ...role('rf'), rate: 3e7 } }));
   // DDR3/DDR4 SDRAM chips (BGA, 60 pads or more): every signal net on them that is not a pair, a rail or
   // a slow pin (reset, ZQ, VREF, test). Their single-ended impedance is part of the layout guide.
   // Chips only: a DIMM socket's pins say nothing (Jetson modules use the SODIMM socket for everything).

@@ -98,7 +98,11 @@ def show(board, nets, at=None, refs=None, parts=False):
     names = set(nets or [])
     named = [r for r in (refs or [])]
     hit = []
-    fps = {fp.GetReference(): fp for fp in board.GetFootprints()}
+    # A panel holds several parts of one name, one on each copy of the board: take the one at the finding's place.
+    same = {}
+    for fp in board.GetFootprints():
+        same.setdefault(fp.GetReference(), []).append(fp)
+    fps = {r: min(l, key=lambda f: _distance(f, at)) if at else l[0] for r, l in same.items()}
     if parts and named:
         for r in named:
             fp = fps.get(r)

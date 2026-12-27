@@ -1,7 +1,8 @@
 # Runs the plugin's window in a real wx web view, the way KiCad does, on a board made with KiCad's own
 # Python module: the checks run, a finding highlights its nets and zooms to them, Esc clears, Check again
-# re-reads the board, and links and Full report go to the browser. Needs KiCad 7+'s pcbnew and wxPython
-# with wx.html2 in the same Python, and a display (on Linux: xvfb-run -a python3 tests/test_panel.py).
+# re-reads the board, links and Full report go to the browser, and on a panel the right copy's part lights
+# up. Needs KiCad 7+'s pcbnew and wxPython with wx.html2 in the same Python, and a display (on Linux:
+# xvfb-run -a python3 tests/test_panel.py).
 #   python3 tests/test_panel.py [path/to/unpacked/plugin]
 import os
 import sys
@@ -82,6 +83,21 @@ def expect(what, ok):
     if not ok:
         problems.append(what)
 
+
+def lit_on_a_panel(x):
+    """Where C1 lights up on a panel of two boards, when the finding is at x mm."""
+    b = pcbnew.BOARD()
+    for mm in (0, 50):
+        fp = pcbnew.FOOTPRINT(b)
+        fp.SetReference('C1')
+        fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(mm), 0))
+        b.Add(fp)
+    panel.show(b, [], {'x': x, 'y': 0}, ['C1'], True)
+    del focused[:]
+    return [round(pcbnew.ToMM(fp.GetPosition().x)) for fp in b.GetFootprints() if fp.IsBrightened()]
+
+
+expect('on a panel, the part on the finding\'s own copy lights up', lit_on_a_panel(1) == [0] and lit_on_a_panel(49) == [50])
 
 steps = [
     lambda: (expect('the checks ran: ' + str(js("document.querySelector('.say') && document.querySelector('.say').textContent")),
